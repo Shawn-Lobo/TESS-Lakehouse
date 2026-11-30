@@ -28,7 +28,7 @@ jobs:
           pip install pytest ruff
 
       - name: Lint Python code with Ruff
-        run: ruff check --ignore UP035 UP006 src tests
+        run: ruff check --ignore UP src tests
 
       - name: Run offline unit tests with Pytest
         run: PYTHONPATH=. pytest -v
