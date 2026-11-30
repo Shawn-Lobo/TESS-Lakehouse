@@ -2,7 +2,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Optional
 
 import boto3
 import requests
@@ -65,7 +65,7 @@ FROM toi
 WHERE toi IS NOT NULL
 """.strip()
 
-DATASETS: Dict[str, str] = {
+DATASETS: dict[str, str] = {
     "confirmed_planets": CONFIRMED_QUERY,
     "tess_candidates": TOI_QUERY,
 }
@@ -142,12 +142,12 @@ def save_s3(csv_data: str, bucket: str, dataset_name: str, snapshot_date: str) -
         raise
 
 
-def run_ingestion(bronze_bucket: Optional[str] = None) -> Dict[str, str]:
+def run_ingestion(bronze_bucket: Optional[str] = None) -> dict[str, str]:
     """Ingest all configured NASA tables into Bronze storage (S3 or local)."""
     snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     target_bucket = (bronze_bucket or os.getenv("BRONZE_BUCKET_NAME", "")).strip()
     session = create_http_session()
-    outputs: Dict[str, str] = {}
+    outputs: dict[str, str] = {}
 
     for dataset_name, query in DATASETS.items():
         csv_data = fetch_tap_table(session, dataset_name, query)
