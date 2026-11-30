@@ -17,7 +17,7 @@ provider "aws" {
 }
 
 variable "aws_region" {
-  default = "me-central-1" # UAE (Dubai) Region
+  default = "me-central-1"
 }
 
 variable "project_name" {
@@ -28,11 +28,11 @@ resource "random_id" "suffix" {
   byte_length = 4
 }
 
-# 1. S3 Medallion Data Lake Buckets (Bronze, Silver, Gold/Athena Results)
+# 1. S3 Medallion Data Lake Buckets (Bronze, Silver, Gold)
 resource "aws_s3_bucket" "datalake" {
   for_each      = toset(["bronze", "silver", "gold"])
   bucket        = "${var.project_name}-${each.key}-${random_id.suffix.hex}"
-  force_destroy = true # Easy cleanup for portfolio demo
+  force_destroy = true
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "bronze_lifecycle" {
@@ -41,6 +41,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "bronze_lifecycle" {
   rule {
     id     = "archive-old-raw-snapshots"
     status = "Enabled"
+
+    filter {}
+
     transition {
       days          = 30
       storage_class = "STANDARD_IA"
@@ -61,7 +64,9 @@ resource "aws_iam_role" "glue_crawler_role" {
     Statement = [{
       Action = "sts:AssumeRole"
       Effect = "Allow"
-      Principal = { Service = "://amazonaws.com" }
+      Principal = {
+        Service = "://amazonaws.com"
+      }
     }]
   })
 }
@@ -110,7 +115,21 @@ resource "aws_athena_workgroup" "astronomy_wg" {
   }
 }
 
-output "bronze_bucket" { value = aws_s3_bucket.datalake["bronze"].bucket }
-output "silver_bucket" { value = aws_s3_bucket.datalake["silver"].bucket }
-output "gold_bucket"   { value = aws_s3_bucket.datalake["gold"].bucket }
- 
+# 4. EventBridge Weekly Schedule (Fridays 06:00 UTC after NASA Thursday updates)
+resource "aws_cloudwatch_event_rule" "weekly_nasa_sync" {
+  name                = "${var.project_name}-weekly-friday-sync"
+  description         = "Triggers weekly ingestion after NASA Thursday catalog updates"
+  schedule_expression = "cron(0 6 ? * FRI *)"
+}
+
+output "bronze_bucket" {
+  value = aws_s3_bucket.datalake["bronze"].bucket
+}
+
+output "silver_bucket" {
+  value = aws_s3_bucket.datalake["silver"].bucket
+}
+
+output "gold_bucket" {
+  value = aws_s3_bucket.datalake["gold"].bucket
+}
