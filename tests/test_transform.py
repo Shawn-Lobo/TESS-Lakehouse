@@ -25,8 +25,7 @@ def test_transform_filters_missing_identifiers():
     ])
 
     cleaned = transform_exoplanet_data(raw_df)
-    assert len(cleaned) == 1
-    assert cleaned.iloc[0]["pl_name"] == "TOI-700 d"
+    assert cleaned["pl_name"].tolist() == ["TOI-700 d"]
 
 
 def test_habitable_candidate_classification():
