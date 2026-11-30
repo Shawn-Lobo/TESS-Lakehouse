@@ -1,1 +1,1 @@
-# AWS-NASA-Exoplanet-Data-Lakehouse
+# TESS-Lakehouse
