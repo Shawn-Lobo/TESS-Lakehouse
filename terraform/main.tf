@@ -1,5 +1,6 @@
 terraform {
   required_version = ">= 1.5.0"
+
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -7,7 +8,7 @@ terraform {
     }
     random = {
       source  = "hashicorp/random"
-      version = "~> 3.6"
+      version = "~> 3.5"
     }
   }
 }
@@ -17,47 +18,91 @@ provider "aws" {
 }
 
 variable "aws_region" {
-  default = "me-central-1"
+  description = "Primary AWS region for S3, Glue, and Athena (Dubai / me-central-1)"
+  type        = string
+  default     = "me-central-1"
 }
 
 variable "project_name" {
-  default = "tess-lakehouse"
+  description = "Project prefix for resource naming"
+  type        = string
+  default     = "tess-lakehouse"
 }
 
 resource "random_id" "suffix" {
   byte_length = 4
 }
 
-# 1. S3 Medallion Data Lake Buckets (Bronze, Silver, Gold)
-resource "aws_s3_bucket" "datalake" {
-  for_each      = toset(["bronze", "silver", "gold"])
-  bucket        = "${var.project_name}-${each.key}-${random_id.suffix.hex}"
-  force_destroy = true
+locals {
+  buckets = {
+    bronze = "${var.project_name}-bronze-${random_id.suffix.hex}"
+    silver = "${var.project_name}-silver-${random_id.suffix.hex}"
+    gold   = "${var.project_name}-gold-${random_id.suffix.hex}"
+  }
+
+  common_tags = {
+    Project     = "TESS-Lakehouse"
+    Environment = "Portfolio"
+    ManagedBy   = "Terraform"
+  }
 }
 
-resource "aws_s3_bucket_lifecycle_configuration" "bronze_lifecycle" {
-  bucket = aws_s3_bucket.datalake["bronze"].id
+# 1. S3 Medallion Buckets (Bronze, Silver, Gold)
+resource "aws_s3_bucket" "medallion" {
+  for_each      = local.buckets
+  bucket        = each.value
+  force_destroy = true
+  tags          = merge(local.common_tags, { Layer = each.key })
+}
+
+resource "aws_s3_bucket_public_access_block" "medallion" {
+  for_each = aws_s3_bucket.medallion
+  bucket   = each.value.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "medallion" {
+  for_each = aws_s3_bucket.medallion
+  bucket   = each.value.id
 
   rule {
-    id     = "archive-old-raw-snapshots"
-    status = "Enabled"
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
 
-    filter {}
+# FinOps Lifecycle Policy: Move raw Bronze CSVs to Standard-IA after 30 days
+resource "aws_s3_bucket_lifecycle_configuration" "bronze_finops" {
+  bucket = aws_s3_bucket.medallion["bronze"].id
+
+  rule {
+    id     = "transition-raw-snapshots-to-ia"
+    status = "Enabled"
 
     transition {
       days          = 30
       storage_class = "STANDARD_IA"
     }
+
+    expiration {
+      days = 365
+    }
   }
 }
 
 # 2. AWS Glue Data Catalog & Crawler
-resource "aws_glue_catalog_database" "astronomy_db" {
-  name = "tess_lakehouse_catalog"
+resource "aws_glue_catalog_database" "exoplanets" {
+  name        = "tess_lakehouse_db"
+  description = "Catalog for NASA Exoplanet Archive and TESS Parquet datasets"
 }
 
 resource "aws_iam_role" "glue_crawler_role" {
-  name = "${var.project_name}-glue-role-${random_id.suffix.hex}"
+  name = "${var.project_name}-glue-crawler-role-${random_id.suffix.hex}"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -69,6 +114,8 @@ resource "aws_iam_role" "glue_crawler_role" {
       }
     }]
   })
+
+  tags = local.common_tags
 }
 
 resource "aws_iam_role_policy_attachment" "glue_service" {
@@ -76,60 +123,78 @@ resource "aws_iam_role_policy_attachment" "glue_service" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole"
 }
 
-resource "aws_iam_role_policy" "glue_s3_access" {
-  name = "silver-bucket-read"
+resource "aws_iam_role_policy" "glue_silver_read" {
+  name = "least-privilege-silver-read"
   role = aws_iam_role.glue_crawler_role.id
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect = "Allow"
-      Action = ["s3:GetObject", "s3:ListBucket"]
+      Action = [
+        "s3:GetObject",
+        "s3:ListBucket"
+      ]
       Resource = [
-        aws_s3_bucket.datalake["silver"].arn,
-        "${aws_s3_bucket.datalake["silver"].arn}/*"
+        aws_s3_bucket.medallion["silver"].arn,
+        "${aws_s3_bucket.medallion["silver"].arn}/*"
       ]
     }]
   })
 }
 
 resource "aws_glue_crawler" "silver_crawler" {
-  database_name = aws_glue_catalog_database.astronomy_db.name
   name          = "${var.project_name}-silver-crawler"
+  database_name = aws_glue_catalog_database.exoplanets.name
   role          = aws_iam_role.glue_crawler_role.arn
 
   s3_target {
-    path = "s3://${aws_s3_bucket.datalake["silver"].bucket}/exoplanets/"
+    path = "s3://${aws_s3_bucket.medallion["silver"].bucket}/confirmed_planets/"
   }
+
+  s3_target {
+    path = "s3://${aws_s3_bucket.medallion["silver"].bucket}/tess_candidates/"
+  }
+
+  schema_change_policy {
+    delete_behavior = "LOG"
+    update_behavior = "UPDATE_IN_DATABASE"
+  }
+
+  tags = local.common_tags
 }
 
-# 3. Amazon Athena Workgroup
-resource "aws_athena_workgroup" "astronomy_wg" {
-  name          = "${var.project_name}-wg"
+# 3. Amazon Athena Workgroup with FinOps Scan Guardrail (100 MB limit per query)
+resource "aws_athena_workgroup" "analytics" {
+  name          = "${var.project_name}-workgroup"
   force_destroy = true
 
   configuration {
+    enforce_workgroup_configuration    = true
+    publish_cloudwatch_metrics_enabled = true
+    bytes_scanned_cutoff_per_query     = 104857600 # 100 MB FinOps cost guardrail
+
     result_configuration {
-      output_location = "s3://${aws_s3_bucket.datalake["gold"].bucket}/athena-results/"
+      output_location = "s3://${aws_s3_bucket.medallion["gold"].bucket}/athena-results/"
     }
   }
+
+  tags = local.common_tags
 }
 
-# 4. EventBridge Weekly Schedule (Fridays 06:00 UTC after NASA Thursday updates)
-resource "aws_cloudwatch_event_rule" "weekly_nasa_sync" {
-  name                = "${var.project_name}-weekly-friday-sync"
-  description         = "Triggers weekly ingestion after NASA Thursday catalog updates"
-  schedule_expression = "cron(0 6 ? * FRI *)"
-}
-
+# Outputs for CLI / GitHub Actions integration
 output "bronze_bucket" {
-  value = aws_s3_bucket.datalake["bronze"].bucket
+  value = aws_s3_bucket.medallion["bronze"].bucket
 }
 
 output "silver_bucket" {
-  value = aws_s3_bucket.datalake["silver"].bucket
+  value = aws_s3_bucket.medallion["silver"].bucket
 }
 
 output "gold_bucket" {
-  value = aws_s3_bucket.datalake["gold"].bucket
+  value = aws_s3_bucket.medallion["gold"].bucket
+}
+
+output "athena_workgroup" {
+  value = aws_athena_workgroup.analytics.name
 }
