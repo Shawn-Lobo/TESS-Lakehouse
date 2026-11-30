@@ -3,7 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import boto3
 import pandas as pd
@@ -15,7 +15,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("tess_lakehouse.bedrock")
 
-# FinOps choice: Claude 3 Haiku balances low latency, low token cost, and strong scientific reasoning
 DEFAULT_MODEL_ID = "anthropic.claude-3-haiku-20240307-v1:0"
 
 SYSTEM_PROMPT = """
@@ -32,7 +31,7 @@ Rules:
 """.strip()
 
 
-def load_top_candidates(limit: int = 10) -> List[Dict[str, Any]]:
+def load_top_candidates(limit: int = 10) -> list[dict[str, Any]]:
     """Retrieve top unconfirmed Habitable Zone TESS candidates from local Silver Parquet."""
     matches = sorted(Path("data/silver").glob("tess_candidates/ingest_date=*/tess_candidates.parquet"))
     if not matches:
@@ -40,7 +39,6 @@ def load_top_candidates(limit: int = 10) -> List[Dict[str, Any]]:
 
     df = pd.read_parquet(matches[-1])
 
-    # Filter for unconfirmed Planet Candidates (PC) inside the Habitable Zone
     if "is_unconfirmed_pc" in df.columns:
         candidates = df[df["is_unconfirmed_pc"] & df["is_habitable_zone"]].copy()
     else:
@@ -70,7 +68,7 @@ def load_top_candidates(limit: int = 10) -> List[Dict[str, Any]]:
     return json.loads(candidates[available_cols].to_json(orient="records"))
 
 
-def generate_local_fallback_report(candidates: List[Dict[str, Any]]) -> str:
+def generate_local_fallback_report(candidates: list[dict[str, Any]]) -> str:
     """Deterministic offline report when AWS credentials or Bedrock access are disabled."""
     lines = [
         "# TESS Habitable Zone Candidate Vetting Brief (Local Offline Mode)",
@@ -96,7 +94,7 @@ def generate_local_fallback_report(candidates: List[Dict[str, Any]]) -> str:
 
 
 def invoke_bedrock_analyst(
-    candidates: List[Dict[str, Any]],
+    candidates: list[dict[str, Any]],
     model_id: str = DEFAULT_MODEL_ID,
     region_name: Optional[str] = None,
 ) -> str:
@@ -125,7 +123,7 @@ def invoke_bedrock_analyst(
             messages=[{"role": "user", "content": [{"text": user_message}]}],
             inferenceConfig={
                 "maxTokens": 1200,
-                "temperature": 0.1,  # Low temperature minimizes hallucination for scientific tasks
+                "temperature": 0.1,
                 "topP": 0.9,
             },
         )
