@@ -3,7 +3,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Optional
 
 import boto3
 import numpy as np
@@ -137,13 +137,13 @@ def write_silver_parquet(
 def run_transformation(
     bronze_bucket: Optional[str] = None,
     silver_bucket: Optional[str] = None,
-) -> Dict[str, str]:
+) -> dict[str, str]:
     """Transform all Bronze CSV datasets into enriched Silver Parquet tables."""
     snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     b_bucket = (bronze_bucket or os.getenv("BRONZE_BUCKET_NAME", "")).strip()
     s_bucket = (silver_bucket or os.getenv("SILVER_BUCKET_NAME", "")).strip()
 
-    outputs: Dict[str, str] = {}
+    outputs: dict[str, str] = {}
     for dataset_name in ["confirmed_planets", "tess_candidates"]:
         raw_df = read_bronze_csv(dataset_name, snapshot_date, b_bucket)
         clean_df = clean_dataset(raw_df, dataset_name)
