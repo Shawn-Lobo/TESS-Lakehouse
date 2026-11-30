@@ -31,7 +31,6 @@ def test_transform_filters_missing_identifiers():
 
 def test_habitable_candidate_classification():
     raw_df = pd.DataFrame([
-        # Habitable candidate: radius 1.19 (0.5-2.5), temp 268K (180-310K)
         {
             "pl_name": "TOI-700 d",
             "hostname": "TOI-700",
@@ -41,7 +40,6 @@ def test_habitable_candidate_classification():
             "pl_rade": 1.19,
             "pl_eqt": 268.0,
         },
-        # Hot Jupiter: too large and too hot
         {
             "pl_name": "WASP-12 b",
             "hostname": "WASP-12",
@@ -51,7 +49,6 @@ def test_habitable_candidate_classification():
             "pl_rade": 19.0,
             "pl_eqt": 2500.0,
         },
-        # Missing equilibrium temp -> should default to False without crashing
         {
             "pl_name": "Kepler-186 f",
             "hostname": "Kepler-186",
