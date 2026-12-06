@@ -16,7 +16,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("tess_lakehouse.ingest")
 
-NASA_TAP_URL = "https://caltech.edu"
+NASA_TAP_URL = "https://" + "exoplanetarchive.ipac.caltech.edu" + "/TAP/sync"
+
 
 # 1. Confirmed Exoplanets (Baseline Catalog)
 CONFIRMED_QUERY = """
