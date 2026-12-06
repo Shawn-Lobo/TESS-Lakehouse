@@ -110,7 +110,7 @@ resource "aws_iam_role" "glue_crawler_role" {
       Action = "sts:AssumeRole"
       Effect = "Allow"
       Principal = {
-        Service = "://amazonaws.com"
+        Service = "https://amazonaws.com"
       }
     }]
   })
