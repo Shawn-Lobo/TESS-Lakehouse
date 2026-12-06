@@ -127,7 +127,7 @@ def invoke_bedrock_analyst(
                 "topP": 0.9,
             },
         )
-        return response["output"]["message"]["content"]["text"]
+        return response["output"]["message"]["content"][0]["text"]
     except (ClientError, BotoCoreError) as exc:
         logger.warning("Bedrock invocation failed (%s); falling back to local brief.", exc)
         return generate_local_fallback_report(candidates)
