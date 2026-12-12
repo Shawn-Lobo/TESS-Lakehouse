@@ -1,0 +1,65 @@
+name: Weekly TESS Lakehouse Pipeline
+
+on:
+  schedule:
+    # Weekly on Fridays at 06:00 UTC (aligned with NASA Thursday catalog updates)
+    - cron: "0 6 * * 5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-pipeline:
+    name: Ingest, Transform & Update Lifetime Catalog
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run NASA Ingestion, Parquet Transform, Lifetime Tracker & Brief
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION || 'me-central-1' }}
+          BEDROCK_REGION: ${{ vars.BEDROCK_REGION || 'me-central-1' }}
+          BEDROCK_FALLBACK_REGION: ${{ vars.BEDROCK_FALLBACK_REGION || 'us-east-1' }}
+          BRONZE_BUCKET_NAME: ${{ secrets.BRONZE_BUCKET_NAME }}
+          SILVER_BUCKET_NAME: ${{ secrets.SILVER_BUCKET_NAME }}
+          GOLD_BUCKET_NAME: ${{ secrets.GOLD_BUCKET_NAME }}
+          ENABLE_BEDROCK: ${{ vars.ENABLE_BEDROCK || 'false' }}
+        run: |
+          python src/ingest_nasa.py
+          python src/transform_parquet.py
+          python src/lifetime_tracker.py
+          python src/bedrock_analyst.py
+
+      - name: Upload Gold Vetting Brief Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tess-gold-vetting-brief
+          path: data/gold/
+          if-no-files-found: ignore
+
+      - name: Commit updated lifetime discovery records
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/tess_lifetime_records.csv data/LIFETIME_DISCOVERIES.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update TESS lifetime discovery records [skip ci]"
+            git push
+          else
+            echo "No changes to lifetime discovery records."
+          fi

@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# TESS-Lakehouse transient local lakehouse layers (keep lifetime records tracked)
+data/bronze/
+data/silver/
+data/gold/
+
+# Terraform local state and provider cache
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*

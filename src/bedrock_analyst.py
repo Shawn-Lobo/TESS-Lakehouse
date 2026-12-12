@@ -6,8 +6,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 import boto3
-import pandas as pd
 from botocore.exceptions import BotoCoreError, ClientError
+
+try:
+    from src.storage import read_latest_silver_parquet
+except ImportError:
+    from storage import read_latest_silver_parquet
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,6 +20,8 @@ logging.basicConfig(
 logger = logging.getLogger("tess_lakehouse.bedrock")
 
 DEFAULT_MODEL_ID = "anthropic.claude-3-haiku-20240307-v1:0"
+DEFAULT_BEDROCK_REGION = "me-central-1"
+DEFAULT_BEDROCK_FALLBACK_REGION = "us-east-1"
 
 SYSTEM_PROMPT = """
 You are an expert exoplanet astrophysicist assisting the TESS Follow-up Observing Program (TFOP).
@@ -31,13 +37,12 @@ Rules:
 """.strip()
 
 
-def load_top_candidates(limit: int = 10) -> list[dict[str, Any]]:
-    """Retrieve top unconfirmed Habitable Zone TESS candidates from local Silver Parquet."""
-    matches = sorted(Path("data/silver").glob("tess_candidates/ingest_date=*/tess_candidates.parquet"))
-    if not matches:
-        raise FileNotFoundError("No Silver Parquet found for 'tess_candidates'. Run transform_parquet.py first.")
-
-    df = pd.read_parquet(matches[-1])
+def load_top_candidates(
+    limit: int = 10,
+    silver_bucket: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Retrieve top unconfirmed Habitable Zone TESS candidates from S3 or local Silver Parquet."""
+    df = read_latest_silver_parquet("tess_candidates", silver_bucket=silver_bucket)
 
     if "is_unconfirmed_pc" in df.columns:
         candidates = df[df["is_unconfirmed_pc"] & df["is_habitable_zone"]].copy()
@@ -97,8 +102,9 @@ def invoke_bedrock_analyst(
     candidates: list[dict[str, Any]],
     model_id: str = DEFAULT_MODEL_ID,
     region_name: Optional[str] = None,
+    fallback_region: Optional[str] = None,
 ) -> str:
-    """Call Amazon Bedrock Converse API with low-temperature scientific grounding."""
+    """Call Amazon Bedrock Converse API defaulting to me-central-1 with regional & offline fallback."""
     if not candidates:
         return "No unconfirmed Habitable Zone TESS candidates matched the filter criteria."
 
@@ -107,36 +113,56 @@ def invoke_bedrock_analyst(
         logger.info("ENABLE_BEDROCK is not 'true'; generating local offline vetting brief.")
         return generate_local_fallback_report(candidates)
 
-    region = region_name or os.getenv("AWS_REGION", "us-east-1")
-    client = boto3.client("bedrock-runtime", region_name=region)
+    primary_region = (
+        region_name
+        or os.getenv("BEDROCK_REGION")
+        or os.getenv("AWS_REGION")
+        or DEFAULT_BEDROCK_REGION
+    ).strip()
+    secondary_region = (
+        fallback_region
+        if fallback_region is not None
+        else os.getenv("BEDROCK_FALLBACK_REGION", DEFAULT_BEDROCK_FALLBACK_REGION)
+    ).strip()
+
+    regions_to_try = [primary_region]
+    if secondary_region and secondary_region != primary_region:
+        regions_to_try.append(secondary_region)
 
     user_message = (
         "Here are the top unconfirmed Habitable Zone TESS candidates from our Silver Parquet layer:\n\n"
         f"```json\n{json.dumps(candidates, indent=2)}\n```"
     )
 
-    try:
-        logger.info("Invoking Amazon Bedrock model '%s' in region '%s'...", model_id, region)
-        response = client.converse(
-            modelId=model_id,
-            system=[{"text": SYSTEM_PROMPT}],
-            messages=[{"role": "user", "content": [{"text": user_message}]}],
-            inferenceConfig={
-                "maxTokens": 1200,
-                "temperature": 0.1,
-                "topP": 0.9,
-            },
-        )
-        return response["output"]["message"]["content"][0]["text"]
-    except (ClientError, BotoCoreError) as exc:
-        logger.warning("Bedrock invocation failed (%s); falling back to local brief.", exc)
-        return generate_local_fallback_report(candidates)
+    for region in regions_to_try:
+        try:
+            logger.info("Invoking Amazon Bedrock model '%s' in region '%s'...", model_id, region)
+            client = boto3.client("bedrock-runtime", region_name=region)
+            response = client.converse(
+                modelId=model_id,
+                system=[{"text": SYSTEM_PROMPT}],
+                messages=[{"role": "user", "content": [{"text": user_message}]}],
+                inferenceConfig={
+                    "maxTokens": 1200,
+                    "temperature": 0.1,
+                    "topP": 0.9,
+                },
+            )
+            return response["output"]["message"]["content"][0]["text"]
+        except (ClientError, BotoCoreError) as exc:
+            logger.warning("Bedrock invocation failed in region '%s' (%s).", region, exc)
+
+    logger.warning("All Bedrock regions failed; falling back to local offline brief.")
+    return generate_local_fallback_report(candidates)
 
 
-def run_vetting_analysis(gold_bucket: Optional[str] = None) -> str:
+def run_vetting_analysis(
+    silver_bucket: Optional[str] = None,
+    gold_bucket: Optional[str] = None,
+) -> str:
     """End-to-end RAG vetting pipeline: retrieve top Silver candidates -> generate Gold report."""
     snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    candidates = load_top_candidates(limit=10)
+    candidates = load_top_candidates(limit=10, silver_bucket=silver_bucket)
     report_md = invoke_bedrock_analyst(candidates)
 
     target_bucket = (gold_bucket or os.getenv("GOLD_BUCKET_NAME", "")).strip()

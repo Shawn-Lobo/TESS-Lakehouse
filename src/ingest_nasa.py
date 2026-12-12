@@ -38,8 +38,7 @@ SELECT
     st_mass,
     sy_dist,
     ra,
-    dec,
-    rowupdate
+    dec
 FROM pscomppars
 WHERE pl_name IS NOT NULL
 """.strip()
@@ -96,6 +95,13 @@ def fetch_tap_table(session: requests.Session, dataset_name: str, query: str) ->
     }
 
     response = session.post(NASA_TAP_URL, data=payload, timeout=60)
+    if not response.ok:
+        logger.error(
+            "NASA TAP API error (%d) for '%s': %s",
+            response.status_code,
+            dataset_name,
+            response.text[:500],
+        )
     response.raise_for_status()
 
     csv_text = response.text

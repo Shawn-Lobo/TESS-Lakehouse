@@ -84,6 +84,8 @@ resource "aws_s3_bucket_lifecycle_configuration" "bronze_finops" {
     id     = "transition-raw-snapshots-to-ia"
     status = "Enabled"
 
+    filter {}
+
     transition {
       days          = 30
       storage_class = "STANDARD_IA"
@@ -110,7 +112,7 @@ resource "aws_iam_role" "glue_crawler_role" {
       Action = "sts:AssumeRole"
       Effect = "Allow"
       Principal = {
-        Service = "https://amazonaws.com"
+        Service = "glue.amazonaws.com"
       }
     }]
   })
@@ -147,6 +149,7 @@ resource "aws_glue_crawler" "silver_crawler" {
   name          = "${var.project_name}-silver-crawler"
   database_name = aws_glue_catalog_database.exoplanets.name
   role          = aws_iam_role.glue_crawler_role.arn
+  schedule      = "cron(30 6 ? * FRI *)"
 
   s3_target {
     path = "s3://${aws_s3_bucket.medallion["silver"].bucket}/confirmed_planets/"

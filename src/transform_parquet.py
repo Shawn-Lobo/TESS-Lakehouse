@@ -8,6 +8,12 @@ from typing import Optional
 import boto3
 import numpy as np
 import pandas as pd
+from botocore.exceptions import ClientError
+
+try:
+    from src.storage import find_latest_s3_key
+except ImportError:
+    from storage import find_latest_s3_key
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,11 +28,13 @@ def compute_physics_features(df: pd.DataFrame) -> pd.DataFrame:
     """Enrich exoplanet catalog with stellar luminosity, habitable zone flags, and ESI."""
     out = df.copy()
 
-    # Ensure core numeric columns are safely coerced
+    # Ensure core numeric columns exist and are safely coerced
     numeric_cols = ["pl_orbper", "pl_rade", "pl_eqt", "pl_insol", "st_teff", "st_rad", "sy_dist"]
     for col in numeric_cols:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce")
+        else:
+            out[col] = np.nan
 
     # 1. Stellar Luminosity (L / L_sun) via Stefan-Boltzmann Law: (R/R_sun)^2 * (T/T_sun)^4
     out["stellar_luminosity_solar"] = np.where(
@@ -71,7 +79,17 @@ def clean_dataset(df: pd.DataFrame, dataset_name: str) -> pd.DataFrame:
     df = df.dropna(how="all").copy()
 
     if "tic_id" in df.columns:
-        df["tic_id"] = df["tic_id"].astype(str).str.replace("TIC ", "", regex=False).str.strip()
+        tic_series = (
+            df["tic_id"]
+            .astype("string")
+            .str.replace("TIC ", "", regex=False)
+            .str.strip()
+            .str.replace(r"\.0$", "", regex=True)
+        )
+        df["tic_id"] = tic_series.where(
+            tic_series.notna() & ~tic_series.str.lower().isin({"", "nan", "none", "<na>"}),
+            pd.NA,
+        )
 
     if dataset_name == "confirmed_planets" and "pl_name" in df.columns:
         df = df.drop_duplicates(subset=["pl_name"], keep="last")
@@ -90,8 +108,27 @@ def read_bronze_csv(dataset_name: str, snapshot_date: str, bronze_bucket: str) -
         s3_key = f"{dataset_name}/ingest_date={snapshot_date}/{dataset_name}.csv"
         logger.info("Reading Bronze CSV from s3://%s/%s", bronze_bucket, s3_key)
         s3_client = boto3.client("s3")
-        obj = s3_client.get_object(Bucket=bronze_bucket, Key=s3_key)
-        return pd.read_csv(io.BytesIO(obj["Body"].read()))
+        try:
+            obj = s3_client.get_object(Bucket=bronze_bucket, Key=s3_key)
+            return pd.read_csv(io.BytesIO(obj["Body"].read()))
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "")
+            if error_code not in {"NoSuchKey", "404"}:
+                raise
+            # Fallback to latest available S3 partition if run on a different UTC day
+            latest_key = find_latest_s3_key(
+                s3_client,
+                bucket=bronze_bucket,
+                prefix=f"{dataset_name}/ingest_date=",
+                suffix=f"/{dataset_name}.csv",
+            )
+            if not latest_key:
+                raise FileNotFoundError(
+                    f"No Bronze CSV found in s3://{bronze_bucket}/{dataset_name}/."
+                ) from exc
+            logger.info("Falling back to latest S3 Bronze CSV: s3://%s/%s", bronze_bucket, latest_key)
+            obj = s3_client.get_object(Bucket=bronze_bucket, Key=latest_key)
+            return pd.read_csv(io.BytesIO(obj["Body"].read()))
 
     local_path = Path("data/bronze") / dataset_name / f"ingest_date={snapshot_date}" / f"{dataset_name}.csv"
     if not local_path.exists():
