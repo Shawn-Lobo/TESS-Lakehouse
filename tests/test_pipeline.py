@@ -86,6 +86,7 @@ def test_clean_dataset_handles_missing_tic_and_partial_columns():
 def test_bedrock_offline_fallback(monkeypatch):
     """Ensure Bedrock analyst runs safely in offline mode without AWS credentials."""
     monkeypatch.setenv("ENABLE_BEDROCK", "false")
+    monkeypatch.setenv("USE_LOCAL_OLLAMA", "false")
     candidates = [
         {
             "toi": "700.01",

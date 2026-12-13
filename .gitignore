@@ -232,3 +232,6 @@ data/gold/
 .terraform.lock.hcl
 *.tfstate
 *.tfstate.*
+
+GEMINI.md
+AGENTS.md

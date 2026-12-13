@@ -1,9 +1,8 @@
 import io
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
 
 import boto3
 import numpy as np
@@ -172,11 +171,11 @@ def write_silver_parquet(
 
 
 def run_transformation(
-    bronze_bucket: Optional[str] = None,
-    silver_bucket: Optional[str] = None,
+    bronze_bucket: str | None = None,
+    silver_bucket: str | None = None,
 ) -> dict[str, str]:
     """Transform all Bronze CSV datasets into enriched Silver Parquet tables."""
-    snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
     b_bucket = (bronze_bucket or os.getenv("BRONZE_BUCKET_NAME", "")).strip()
     s_bucket = (silver_bucket or os.getenv("SILVER_BUCKET_NAME", "")).strip()
 

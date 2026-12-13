@@ -2,7 +2,6 @@ import io
 import logging
 import os
 from pathlib import Path
-from typing import Optional
 
 import boto3
 import pandas as pd
@@ -15,7 +14,7 @@ def find_latest_s3_key(
     bucket: str,
     prefix: str,
     suffix: str,
-) -> Optional[str]:
+) -> str | None:
     """Return the lexicographically latest S3 object key matching prefix and suffix."""
     paginator = s3_client.get_paginator("list_objects_v2")
     keys: list[str] = []
@@ -29,7 +28,7 @@ def find_latest_s3_key(
 
 def read_latest_silver_parquet(
     dataset_name: str,
-    silver_bucket: Optional[str] = None,
+    silver_bucket: str | None = None,
     local_silver_dir: Path = Path("data/silver"),
 ) -> pd.DataFrame:
     """Load the latest Silver Parquet snapshot from S3 (if configured) or local storage."""

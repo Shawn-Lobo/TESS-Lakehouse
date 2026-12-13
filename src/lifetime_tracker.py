@@ -1,7 +1,6 @@
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
 
 import pandas as pd
 
@@ -108,11 +107,11 @@ def _prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 def merge_lifetime_records(
     new_df: pd.DataFrame,
-    existing_df: Optional[pd.DataFrame] = None,
-    snapshot_date: Optional[str] = None,
+    existing_df: pd.DataFrame | None = None,
+    snapshot_date: str | None = None,
 ) -> pd.DataFrame:
     """Merge new TESS candidates into lifetime records, deduplicated by (tic_id, toi)."""
-    run_date = snapshot_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    run_date = snapshot_date or datetime.now(UTC).strftime("%Y-%m-%d")
 
     incoming = _prepare_frame(new_df)
     incoming["last_seen_date"] = run_date
@@ -173,10 +172,10 @@ def _fmt_num(val, decimals: int = 2) -> str:
 
 def render_lifetime_markdown(
     df: pd.DataFrame,
-    updated_at: Optional[str] = None,
+    updated_at: str | None = None,
 ) -> str:
     """Generate a human-readable Markdown summary of lifetime TESS discoveries."""
-    timestamp = updated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    timestamp = updated_at or datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     total_tois = len(df)
     non_null_tics = df["tic_id"].dropna()
     unique_stars = int(non_null_tics.nunique())
@@ -259,15 +258,15 @@ def render_lifetime_markdown(
 
 
 def update_lifetime_records(
-    silver_bucket: Optional[str] = None,
+    silver_bucket: str | None = None,
     csv_path: Path = DEFAULT_CSV_PATH,
     md_path: Path = DEFAULT_MD_PATH,
-    snapshot_date: Optional[str] = None,
+    snapshot_date: str | None = None,
 ) -> tuple[str, str]:
     """Read latest Silver TESS candidates and update lifetime CSV and Markdown summary."""
     candidates_df = read_latest_silver_parquet("tess_candidates", silver_bucket=silver_bucket)
 
-    existing_df: Optional[pd.DataFrame] = None
+    existing_df: pd.DataFrame | None = None
     if csv_path.exists():
         existing_df = pd.read_csv(csv_path, dtype={"tic_id": "string", "toi": "string"})
 

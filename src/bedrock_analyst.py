@@ -2,13 +2,16 @@ import json
 import logging
 import os
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 from urllib.error import URLError
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from dotenv import load_dotenv
+
+load_dotenv()
 
 try:
     from src.storage import read_latest_silver_parquet
@@ -41,7 +44,7 @@ Rules:
 
 def load_top_candidates(
     limit: int = 10,
-    silver_bucket: Optional[str] = None,
+    silver_bucket: str | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve top unconfirmed Habitable Zone TESS candidates from S3 or local Silver Parquet."""
     df = read_latest_silver_parquet("tess_candidates", silver_bucket=silver_bucket)
@@ -102,9 +105,9 @@ def generate_local_fallback_report(candidates: list[dict[str, Any]]) -> str:
 
 def invoke_local_ollama_analyst(
     user_message: str,
-    model_name: Optional[str] = None,
-    ollama_url: Optional[str] = None,
-) -> Optional[str]:
+    model_name: str | None = None,
+    ollama_url: str | None = None,
+) -> str | None:
     """Call local Ollama OpenAI-compatible endpoint for $0 AI vetting on local GPU."""
     target_model = (model_name or os.getenv("OLLAMA_MODEL", "qwen2.5-coder:14b")).strip()
     base_url = (
@@ -142,8 +145,8 @@ def invoke_local_ollama_analyst(
 def invoke_bedrock_analyst(
     candidates: list[dict[str, Any]],
     model_id: str = DEFAULT_MODEL_ID,
-    region_name: Optional[str] = None,
-    fallback_region: Optional[str] = None,
+    region_name: str | None = None,
+    fallback_region: str | None = None,
 ) -> str:
     """Call Amazon Bedrock Converse API with optional local Ollama & deterministic fallback."""
     if not candidates:
@@ -204,11 +207,11 @@ def invoke_bedrock_analyst(
 
 
 def run_vetting_analysis(
-    silver_bucket: Optional[str] = None,
-    gold_bucket: Optional[str] = None,
+    silver_bucket: str | None = None,
+    gold_bucket: str | None = None,
 ) -> str:
     """End-to-end RAG vetting pipeline: retrieve top Silver candidates -> generate Gold report."""
-    snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
     candidates = load_top_candidates(limit=10, silver_bucket=silver_bucket)
     report_md = invoke_bedrock_analyst(candidates)
 

@@ -1,8 +1,7 @@
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
 
 import boto3
 import requests
@@ -149,9 +148,9 @@ def save_s3(csv_data: str, bucket: str, dataset_name: str, snapshot_date: str) -
         raise
 
 
-def run_ingestion(bronze_bucket: Optional[str] = None) -> dict[str, str]:
+def run_ingestion(bronze_bucket: str | None = None) -> dict[str, str]:
     """Ingest all configured NASA tables into Bronze storage (S3 or local)."""
-    snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
     target_bucket = (bronze_bucket or os.getenv("BRONZE_BUCKET_NAME", "")).strip()
     session = create_http_session()
     outputs: dict[str, str] = {}
