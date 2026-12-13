@@ -6,3 +6,6 @@ boto3==1.34.131
 pytest==8.2.2
 
 python-dotenv>=1.0.0
+
+lightkurve>=2.4.0
+astropy>=6.0.0

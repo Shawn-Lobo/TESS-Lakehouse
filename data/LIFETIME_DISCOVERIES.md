@@ -1,6 +1,6 @@
 # TESS Lifetime Discoveries Summary
 
-*Last updated: 2026-12-13 10:57 UTC*
+*Last updated: 2026-12-13 13:14 UTC*
 
 Deduplicated lifetime catalog of TESS Objects of Interest (`toi`) keyed by `(tic_id, toi)` so multi-planet candidate systems around the same host star are preserved.
 

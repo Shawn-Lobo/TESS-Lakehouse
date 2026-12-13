@@ -50,10 +50,13 @@ Rules:
 
 def load_top_candidates(
     limit: int = 10,
-    silver_bucket: str | None = None,
+    silver_bucket: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve top unconfirmed Habitable Zone TESS candidates from S3 or local Silver Parquet."""
-    df = read_latest_silver_parquet("tess_candidates", silver_bucket=silver_bucket)
+     """Retrieve top unconfirmed Habitable Zone TESS candidates (with BLS metrics if available)."""
+    try:
+        df = read_latest_silver_parquet("tess_hz_vetted", silver_bucket=silver_bucket)
+    except FileNotFoundError:
+        df = read_latest_silver_parquet("tess_candidates", silver_bucket=silver_bucket)
 
     if "is_unconfirmed_pc" in df.columns:
         candidates = df[df["is_unconfirmed_pc"] & df["is_habitable_zone"]].copy()
@@ -87,7 +90,15 @@ def load_top_candidates(
         "st_teff",
         "st_rad",
         "sy_dist",
-        "earth_similarity_index",
+        "earth_similarity_index",      
+        "sectors_analyzed",
+        "bls_period_days",
+        "bls_depth_ppm",
+        "bls_sde",
+        "period_match_catalog",
+        "bls_verified",
+    ]
+
     ]
     available_cols = [c for c in cols if c in candidates.columns]
     return json.loads(candidates[available_cols].to_json(orient="records"))
