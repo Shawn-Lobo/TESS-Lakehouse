@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+import numpy as np
 import pandas as pd
 import pytest
 from botocore.exceptions import ClientError
@@ -11,6 +12,7 @@ from src.lifetime_tracker import (
     render_lifetime_markdown,
     update_lifetime_records,
 )
+from src.lightcurve_scanner import run_bls_on_lightcurve
 from src.transform_parquet import clean_dataset, compute_physics_features
 
 
@@ -263,3 +265,31 @@ def test_ingest_local_mocked_tap(tmp_path, monkeypatch):
     assert set(outputs.keys()) == {"confirmed_planets", "tess_candidates"}
     for path_str in outputs.values():
         assert (tmp_path / path_str).exists()
+
+def test_run_bls_on_synthetic_transit() -> None:
+    """Verify BLS periodogram recovers an injected synthetic planetary transit offline."""
+    rng = np.random.default_rng(42)
+    time_days = np.linspace(0.0, 27.4, 4000)  # Single TESS sector baseline (~27.4 days)
+    flux = 1.0 + rng.normal(0.0, 0.0003, size=len(time_days))
+
+    injected_period = 4.2
+    injected_duration = 0.12  # ~2.88 hours
+    injected_depth = 0.0025  # 2,500 ppm
+
+    phase = (time_days % injected_period) / injected_period
+    in_transit = phase < (injected_duration / injected_period)
+    flux[in_transit] -= injected_depth
+
+    result = run_bls_on_lightcurve(
+        time_days=time_days,
+        flux=flux,
+        min_period=1.0,
+        max_period=15.0,
+    )
+
+    assert result["bls_status"] == "ok"
+    assert result["bls_verified"] is True
+    assert result["bls_sde"] is not None and result["bls_sde"] > 7.0
+    assert result["bls_period_days"] is not None
+    assert abs(result["bls_period_days"] - injected_period) < 0.05
+    assert result["bls_depth_ppm"] is not None and result["bls_depth_ppm"] > 1500.0

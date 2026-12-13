@@ -50,9 +50,9 @@ Rules:
 
 def load_top_candidates(
     limit: int = 10,
-    silver_bucket: Optional[str] = None,
+    silver_bucket: str | None = None,
 ) -> list[dict[str, Any]]:
-     """Retrieve top unconfirmed Habitable Zone TESS candidates (with BLS metrics if available)."""
+    """Retrieve top unconfirmed Habitable Zone TESS candidates (with BLS metrics if available)."""
     try:
         df = read_latest_silver_parquet("tess_hz_vetted", silver_bucket=silver_bucket)
     except FileNotFoundError:
@@ -68,7 +68,7 @@ def load_top_candidates(
         ascending=[False, True],
         na_position="last",
     ).head(limit)
-    
+
     candidates["radius_regime"] = candidates["pl_rade"].apply(
         lambda r: (
             "Sub-Neptune volatile envelope (> 1.8 R_Earth)"
@@ -76,7 +76,7 @@ def load_top_candidates(
             else "Rocky terrestrial (<= 1.8 R_Earth)"
         )
     )
-    
+
     cols = [
         "toi",
         "tic_id",
@@ -90,7 +90,7 @@ def load_top_candidates(
         "st_teff",
         "st_rad",
         "sy_dist",
-        "earth_similarity_index",      
+        "earth_similarity_index",
         "sectors_analyzed",
         "bls_period_days",
         "bls_depth_ppm",
@@ -98,10 +98,9 @@ def load_top_candidates(
         "period_match_catalog",
         "bls_verified",
     ]
-
-    ]
     available_cols = [c for c in cols if c in candidates.columns]
     return json.loads(candidates[available_cols].to_json(orient="records"))
+
 
 
 def generate_local_fallback_report(candidates: list[dict[str, Any]]) -> str:

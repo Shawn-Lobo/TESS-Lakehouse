@@ -58,6 +58,7 @@ def run_bls_on_lightcurve(
         durations,
         minimum_period=min_period * u.day,
         maximum_period=effective_max_period * u.day,
+        frequency_factor=5.0
     )
     results = bls.power(period_grid, durations)
 
@@ -156,7 +157,7 @@ def scan_tic_lightcurve(
             **bls_metrics,
         }
 
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         logger.warning("MAST light-curve scan failed for %s: %s", target_label, exc)
         return {
             "tic_id": clean_tic,
