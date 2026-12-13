@@ -40,7 +40,8 @@ Rules:
 4. Evaluate astrophysical false-positive risks using strict quantitative thresholds:
    - Flag deep transits ONLY if pl_trandep > 10,000 ppm (eclipsing binary regime); if pl_trandep <= 10,000 ppm, explicitly state that the transit depth is normal and consistent with a planetary radius.
    - Flag evolved/giant host stars ONLY if st_rad > 1.5 R_Sun (which dilutes transit depth and underestimates planet radius).
-   - If pl_rade > 1.8 R_Earth, explicitly flag that the candidate lies above the Fulton radius valley (sub-Neptune volatile envelope regime rather than rocky terrestrial); otherwise (<= 1.8 R_Earth), note it is consistent with a rocky terrestrial planet.
+   - Report the candidate's pre-computed radius_regime field directly to distinguish rocky terrestrial planets (<= 1.8 R_Earth) from volatile-rich sub-Neptunes (> 1.8 R_Earth) above the Fulton radius valley.
+
 
 5. Output clean Markdown suitable for a scientific vetting brief.
 """.strip()
@@ -64,11 +65,20 @@ def load_top_candidates(
         ascending=[False, True],
         na_position="last",
     ).head(limit)
-
+    
+    candidates["radius_regime"] = candidates["pl_rade"].apply(
+        lambda r: (
+            "Sub-Neptune volatile envelope (> 1.8 R_Earth)"
+            if r is not None and r > 1.8
+            else "Rocky terrestrial (<= 1.8 R_Earth)"
+        )
+    )
+    
     cols = [
         "toi",
         "tic_id",
         "planet_class",
+        "radius_regime",
         "pl_rade",
         "pl_orbper",
         "pl_insol",
