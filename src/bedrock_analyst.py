@@ -1,9 +1,11 @@
 import json
 import logging
 import os
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.error import URLError
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -83,7 +85,7 @@ def generate_local_fallback_report(candidates: list[dict[str, Any]]) -> str:
     ]
     for idx, c in enumerate(candidates[:3], start=1):
         lines.append(
-            f"### {idx}. TOI-{c.get('toi')} (TIC {c.get('tic_id')}) — {c.get('planet_class', 'Unknown')}"
+            f"### {idx}. TOI-{c.get('toi')} (TIC {c.get('tic_id')}) -- {c.get('planet_class', 'Unknown')}"
         )
         lines.append(
             f"- **Earth Similarity Index (ESI):** {round(c.get('earth_similarity_index') or 0, 3)}"
@@ -98,19 +100,69 @@ def generate_local_fallback_report(candidates: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def invoke_local_ollama_analyst(
+    user_message: str,
+    model_name: Optional[str] = None,
+    ollama_url: Optional[str] = None,
+) -> Optional[str]:
+    """Call local Ollama OpenAI-compatible endpoint for $0 AI vetting on local GPU."""
+    target_model = (model_name or os.getenv("OLLAMA_MODEL", "qwen2.5-coder:14b")).strip()
+    base_url = (
+        ollama_url
+        or os.getenv("OLLAMA_URL", "http://localhost:11434/v1/chat/completions")
+    ).strip()
+
+    payload = json.dumps({
+        "model": target_model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 4096,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        base_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        logger.info("Invoking local Ollama model '%s' at %s...", target_model, base_url)
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            content = data["choices"][0]["message"].get("content", "")
+            return content.strip() or None
+    except (URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+        logger.warning("Local Ollama invocation failed (%s).", exc)
+        return None
+
+
 def invoke_bedrock_analyst(
     candidates: list[dict[str, Any]],
     model_id: str = DEFAULT_MODEL_ID,
     region_name: Optional[str] = None,
     fallback_region: Optional[str] = None,
 ) -> str:
-    """Call Amazon Bedrock Converse API defaulting to me-central-1 with regional & offline fallback."""
+    """Call Amazon Bedrock Converse API with optional local Ollama & deterministic fallback."""
     if not candidates:
         return "No unconfirmed Habitable Zone TESS candidates matched the filter criteria."
 
+    user_message = (
+        "Here are the top unconfirmed Habitable Zone TESS candidates from our Silver Parquet layer:\n\n"
+        f"```json\n{json.dumps(candidates, indent=2)}\n```"
+    )
+
     use_bedrock = os.getenv("ENABLE_BEDROCK", "false").lower() == "true"
+    use_ollama = os.getenv("USE_LOCAL_OLLAMA", "false").lower() == "true"
+
     if not use_bedrock:
-        logger.info("ENABLE_BEDROCK is not 'true'; generating local offline vetting brief.")
+        if use_ollama:
+            local_ai_report = invoke_local_ollama_analyst(user_message)
+            if local_ai_report:
+                return local_ai_report
+        logger.info("Bedrock/Ollama disabled or unavailable; generating deterministic offline brief.")
         return generate_local_fallback_report(candidates)
 
     primary_region = (
@@ -128,11 +180,6 @@ def invoke_bedrock_analyst(
     regions_to_try = [primary_region]
     if secondary_region and secondary_region != primary_region:
         regions_to_try.append(secondary_region)
-
-    user_message = (
-        "Here are the top unconfirmed Habitable Zone TESS candidates from our Silver Parquet layer:\n\n"
-        f"```json\n{json.dumps(candidates, indent=2)}\n```"
-    )
 
     for region in regions_to_try:
         try:
