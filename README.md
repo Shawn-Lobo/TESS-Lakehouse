@@ -58,7 +58,7 @@ flowchart LR
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, and Earth Similarity Index (ESI) in Snappy-compressed **Apache Parquet** (**S3 Silver**).
 * **Deduplicated Multi-Planet Lifetime Catalog:** `src/lifetime_tracker.py` maintains `data/tess_lifetime_records.csv` deduplicated by composite `(tic_id, toi)`—preserving multiple planet candidates orbiting the same host star while tracking `first_seen_date` and `last_seen_date`—and renders `data/LIFETIME_DISCOVERIES.md`.
-* **Regional Alignment (`me-central-1`) & Fallback:** All Terraform resources target `me-central-1`. `src/bedrock_analyst.py` defaults to `me-central-1` with configurable regional fallback (`BEDROCK_FALLBACK_REGION`) and deterministic offline Markdown fallback when `ENABLE_BEDROCK` is disabled.
+* **Regional Alignment (`me-central-1`) & 3-Tier AI Fallback:** All Terraform resources target `me-central-1`. `src/bedrock_analyst.py` supports a 3-tier execution chain—**Amazon Bedrock** (`converse` API in `me-central-1` with `BEDROCK_FALLBACK_REGION` failover), an optional **local Ollama GPU mode** (`USE_LOCAL_OLLAMA=true` via zero-dependency `urllib.request`), and a **deterministic offline Markdown fallback** when both are disabled.
 * **100% Infrastructure as Code (Terraform):** S3 buckets, encryption, public access blocks, lifecycle rules, IAM least-privilege policies, Glue Catalog/Crawler, and Athena Workgroup (100 MB scan cutoff) are declared in `terraform/main.tf`.
 
 ---
@@ -109,8 +109,12 @@ python src/transform_parquet.py
 # Step 3: Update deduplicated lifetime CSV & Markdown summary
 python src/lifetime_tracker.py
 
-# Step 4: Generate Gold vetting brief (uses local offline mode by default)
+# Step 4: Generate Gold vetting brief (uses deterministic local offline mode by default)
 python src/bedrock_analyst.py
+
+# Step 4b (Optional): Generate full LLM vetting brief locally via Ollama (zero AWS cost)
+USE_LOCAL_OLLAMA=true OLLAMA_MODEL=qwen2.5-coder:14b python src/bedrock_analyst.py
+
 ```
 
 ### 2. Run Lint & Offline Unit Tests
