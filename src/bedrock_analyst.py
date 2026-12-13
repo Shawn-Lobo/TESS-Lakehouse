@@ -37,7 +37,7 @@ Rules:
 1. Ground your analysis strictly in the provided telemetry. Do not invent values or outside claims.
 2. Rank the top 3 candidates for follow-up radial velocity or JWST transmission spectroscopy.
 3. Explain why each candidate stands out (Earth Similarity Index, insolation flux, host star temperature, distance).
-4. Flag potential astrophysical false-positive risks (e.g., giant host star radius, deep transit depth > 10,000 ppm).
+4. Flag potential astrophysical false-positive risks (e.g., "Only flag transit depth as a false-positive risk if pl_trandep > 10000 ppm; explicitly note when transit depths are < 10,000 ppm and consistent with planetary radii").
 5. Output clean Markdown suitable for a scientific vetting brief.
 """.strip()
 
