@@ -37,9 +37,13 @@ Rules:
 1. Ground your analysis strictly in the provided telemetry. Do not invent values or outside claims.
 2. Rank the top 3 candidates for follow-up radial velocity or JWST transmission spectroscopy.
 3. Explain why each candidate stands out (Earth Similarity Index, insolation flux, host star temperature, distance).
-4. Flag potential astrophysical false-positive risks (e.g., "Only flag transit depth as a false-positive risk if pl_trandep > 10000 ppm; explicitly note when transit depths are < 10,000 ppm and consistent with planetary radii").
+4. Evaluate astrophysical false-positive risks using strict quantitative thresholds:
+   - Flag deep transits ONLY if pl_trandep > 10,000 ppm (eclipsing binary regime); if pl_trandep <= 10,000 ppm, explicitly state that the transit depth is normal and consistent with a planetary radius.
+   - Flag evolved/giant host stars ONLY if st_rad > 1.5 R_Sun (which dilutes transit depth and underestimates planet radius).
+   - Flag grazing or radius-inflation risks if pl_rade > 1.8 R_Earth (sub-Neptune volatile envelope regime rather than rocky terrestrial).
 5. Output clean Markdown suitable for a scientific vetting brief.
 """.strip()
+
 
 
 def load_top_candidates(
