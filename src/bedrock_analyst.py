@@ -40,7 +40,8 @@ Rules:
 4. Evaluate astrophysical false-positive risks using strict quantitative thresholds:
    - Flag deep transits ONLY if pl_trandep > 10,000 ppm (eclipsing binary regime); if pl_trandep <= 10,000 ppm, explicitly state that the transit depth is normal and consistent with a planetary radius.
    - Flag evolved/giant host stars ONLY if st_rad > 1.5 R_Sun (which dilutes transit depth and underestimates planet radius).
-   - Flag grazing or radius-inflation risks if pl_rade > 1.8 R_Earth (sub-Neptune volatile envelope regime rather than rocky terrestrial).
+   - If pl_rade > 1.8 R_Earth, explicitly flag that the candidate lies above the Fulton radius valley (sub-Neptune volatile envelope regime rather than rocky terrestrial); otherwise (<= 1.8 R_Earth), note it is consistent with a rocky terrestrial planet.
+
 5. Output clean Markdown suitable for a scientific vetting brief.
 """.strip()
 
