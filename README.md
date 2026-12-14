@@ -63,6 +63,7 @@ flowchart LR
 
 * **Multi-Core Coarse-to-Fine BLS Transit Verification (`src/lightcurve_scanner.py`):** Downloads real TESS photometry from MAST via `lightkurve`, stitches and detrends multi-sector light curves, and runs a hardware-agnostic `ProcessPoolExecutor` (`min(60, os.cpu_count() or 1)`) **two-stage coarse-to-fine Box Least Squares (BLS)** periodogram—delivering a **~34× speedup** on multi-year sector gaps while recovering true orbital periods (such as resolving the ~39.90-day true period of duo-transit candidate **TOI 4353.01 / TIC 176797879** at `SDE = 22.53`).
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
+* **Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and generates phase-folded PNG verification plots alongside auto-saved `ctoi_discoveries.csv` reports.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
 * **Deduplicated Multi-Planet Lifetime Catalog:** `src/lifetime_tracker.py` maintains `data/tess_lifetime_records.csv` deduplicated by composite `(tic_id, toi)`—preserving multiple planet candidates orbiting the same host star while tracking `first_seen_date` and `last_seen_date`—and renders `data/LIFETIME_DISCOVERIES.md`.
@@ -90,6 +91,7 @@ TESS-Lakehouse/
 │   ├── ingest_nasa.py                   # NASA TAP API ingestion -> S3 Bronze / Local
 │   ├── transform_parquet.py             # Cleaning, physics enrichment -> Snappy Parquet
 │   ├── lightcurve_scanner.py            # Multi-core MAST light-curve & BLS transit scanner
+│   ├── ctoi_discovery.py                # Blind CTOI discovery sweep, odd/even check & PNG plots
 │   ├── lifetime_tracker.py              # Deduplicated lifetime CSV & Markdown generator
 │   └── bedrock_analyst.py               # Bedrock Converse / Ollama vetting brief (with fallback)
 ├── terraform/
@@ -126,6 +128,10 @@ python src/lightcurve_scanner.py
 
 # Step 4: Generate Gold vetting brief (reads .env automatically for Ollama/Bedrock, or falls back offline)
 python src/bedrock_analyst.py
+
+# Step 5 (Optional): Run a blind CTOI discovery sweep on unalerted faint FFI stars
+python src/ctoi_discovery.py --limit 25
+
 ```
 
 ### 2. Run Lint & Offline Unit Tests
@@ -167,7 +173,6 @@ terraform destroy
 
 ## 🗺️ Roadmap (Planned Enhancements)
 
-- **Blind CTOI Discovery Sweep (`--tic-id` Batch Mode):** Extend `src/lightcurve_scanner.py` to batch-scan unalerted TESS Input Catalog stars for novel Community TOI (CTOI) transit candidates.
 - **Containerized / Layer-Backed AWS Lambda Deployment:** Provision AWS Lambda functions (`ingest_nasa.lambda_handler`, `transform_parquet.lambda_handler`) and EventBridge rules in Terraform using a Lambda container image or `pandas`/`pyarrow` layer.
 - **Natural-Language-to-Athena-SQL:** Extend `src/bedrock_analyst.py` to translate natural-language astrophysics questions into validated Athena SQL against `tess_lakehouse_db`.
 
