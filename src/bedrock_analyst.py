@@ -34,17 +34,22 @@ Analyze the provided JSON telemetry of unconfirmed TESS Objects of Interest (TOI
 the conservative Habitable Zone.
 
 Rules:
-1. Ground your analysis strictly in the provided telemetry. Do not invent values or outside claims.
-2. Rank the top 3 candidates for follow-up radial velocity or JWST transmission spectroscopy.
+1. Ground your analysis strictly in the provided telemetry. Copy numeric values verbatim from each candidate's exact JSON object—never blend or swap fields between different TOIs, and do not invent values or outside claims.
+2. Rank the top 3 candidates for follow-up radial velocity or JWST transmission spectroscopy, prioritizing candidates with bls_verified = true.
 3. Explain why each candidate stands out (Earth Similarity Index, insolation flux, host star temperature, distance).
 4. Evaluate astrophysical false-positive risks using strict quantitative thresholds:
    - Flag deep transits ONLY if pl_trandep > 10,000 ppm (eclipsing binary regime); if pl_trandep <= 10,000 ppm, explicitly state that the transit depth is normal and consistent with a planetary radius.
    - Flag evolved/giant host stars ONLY if st_rad > 1.5 R_Sun (which dilutes transit depth and underestimates planet radius).
    - Report the candidate's pre-computed radius_regime field directly to distinguish rocky terrestrial planets (<= 1.8 R_Earth) from volatile-rich sub-Neptunes (> 1.8 R_Earth) above the Fulton radius valley.
-
-
-5. Output clean Markdown suitable for a scientific vetting brief.
+5. Evaluate independent Box Least Squares (BLS) light-curve verification metrics:
+   - Report bls_sde, bls_period_days, and whether bls_verified is true (SDE >= 7.0).
+   - If period_match_catalog is true and period_harmonic_multiple == 1, note a direct 1:1 orbital period confirmation against pl_orbper.
+   - If period_match_catalog is true and period_harmonic_multiple > 1, explain that BLS recovered an exact integer sub-harmonic (1/N multiple) of the catalog duo-transit/long-period baseline.
+   - If period_match_catalog is false despite bls_verified being true, note that BLS likely locked onto an inner sibling planet in a multi-planet system or that pl_orbper is an unrefined multi-year gap.
+6. Output clean Markdown suitable for a scientific vetting brief.
 """.strip()
+
+
 
 
 
@@ -63,11 +68,19 @@ def load_top_candidates(
     else:
         candidates = df[df["is_habitable_zone"]].copy()
 
-    candidates = candidates.sort_values(
-        by=["earth_similarity_index", "sy_dist"],
-        ascending=[False, True],
-        na_position="last",
-    ).head(limit)
+    if "bls_verified" in candidates.columns:
+        candidates = candidates.sort_values(
+            by=["bls_verified", "earth_similarity_index", "sy_dist"],
+            ascending=[False, False, True],
+            na_position="last",
+        ).head(limit)
+    else:
+        candidates = candidates.sort_values(
+            by=["earth_similarity_index", "sy_dist"],
+            ascending=[False, True],
+            na_position="last",
+        ).head(limit)
+
 
     candidates["radius_regime"] = candidates["pl_rade"].apply(
         lambda r: (
@@ -93,11 +106,14 @@ def load_top_candidates(
         "earth_similarity_index",
         "sectors_analyzed",
         "bls_period_days",
+        "bls_duration_hours",
         "bls_depth_ppm",
         "bls_sde",
         "period_match_catalog",
+        "period_harmonic_multiple",
         "bls_verified",
     ]
+
     available_cols = [c for c in cols if c in candidates.columns]
     return json.loads(candidates[available_cols].to_json(orient="records"))
 
@@ -237,7 +253,7 @@ def run_vetting_analysis(
 ) -> str:
     """End-to-end RAG vetting pipeline: retrieve top Silver candidates -> generate Gold report."""
     snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
-    candidates = load_top_candidates(limit=10, silver_bucket=silver_bucket)
+    candidates = load_top_candidates(limit=5, silver_bucket=silver_bucket)
     report_md = invoke_bedrock_analyst(candidates)
 
     target_bucket = (gold_bucket or os.getenv("GOLD_BUCKET_NAME", "")).strip()
