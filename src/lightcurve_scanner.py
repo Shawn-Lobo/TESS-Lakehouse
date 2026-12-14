@@ -58,6 +58,7 @@ def run_bls_on_lightcurve(
         return {
             "bls_status": "insufficient_cadences",
             "bls_period_days": None,
+            "bls_t0": None,
             "bls_duration_hours": None,
             "bls_depth_ppm": None,
             "bls_sde": None,
@@ -128,6 +129,7 @@ def run_bls_on_lightcurve(
             fine_power = np.asarray(fine_res.power, dtype=float)
             f_idx = int(np.argmax(fine_power))
             if float(fine_power[f_idx]) > best_power_val:
+                best_t0 = float(fine_res.transit_time[f_idx].to_value(u.day))
                 best_power_val = float(fine_power[f_idx])
                 best_period = float(fine_res.period[f_idx].to_value(u.day))
                 best_duration_hr = float(fine_res.duration[f_idx].to_value(u.hour))
@@ -138,6 +140,7 @@ def run_bls_on_lightcurve(
         best_idx = int(np.argmax(coarse_power))
         best_period = float(coarse_grid[best_idx].to_value(u.day))
         win_res = bls.power(u.Quantity([best_period], u.day), durations)
+        best_t0 = float(win_res.transit_time[0].to_value(u.day))
         best_duration_hr = float(win_res.duration[0].to_value(u.hour))
         best_depth_ppm = float(win_res.depth[0] * 1e6)
         sde = float((coarse_power[best_idx] - coarse_mean) / coarse_std) if coarse_std > 0 else 0.0
@@ -145,6 +148,7 @@ def run_bls_on_lightcurve(
     return {
         "bls_status": "ok",
         "bls_period_days": round(best_period, 5),
+        "bls_t0": round(best_t0, 6),
         "bls_duration_hours": round(best_duration_hr, 3),
         "bls_depth_ppm": round(best_depth_ppm, 2),
         "bls_sde": round(sde, 2),
@@ -173,6 +177,7 @@ def scan_tic_lightcurve(
                 "sectors_analyzed": 0,
                 "bls_status": "no_mast_data",
                 "bls_period_days": None,
+                "bls_t0": None,
                 "bls_duration_hours": None,
                 "bls_depth_ppm": None,
                 "bls_sde": None,
@@ -199,6 +204,7 @@ def scan_tic_lightcurve(
                 "sectors_analyzed": 0,
                 "bls_status": "download_empty",
                 "bls_period_days": None,
+                "bls_t0": None,
                 "bls_duration_hours": None,
                 "bls_depth_ppm": None,
                 "bls_sde": None,
@@ -266,6 +272,7 @@ def scan_tic_lightcurve(
             "sectors_analyzed": 0,
             "bls_status": f"error: {type(exc).__name__}",
             "bls_period_days": None,
+            "bls_t0": None,
             "bls_duration_hours": None,
             "bls_depth_ppm": None,
             "bls_sde": None,

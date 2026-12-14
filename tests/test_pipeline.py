@@ -293,3 +293,236 @@ def test_run_bls_on_synthetic_transit() -> None:
     assert result["bls_period_days"] is not None
     assert abs(result["bls_period_days"] - injected_period) < 0.05
     assert result["bls_depth_ppm"] is not None and result["bls_depth_ppm"] > 1500.0
+
+from unittest.mock import patch
+
+from src.ctoi_discovery import (
+    check_odd_even_transit_consistency,
+    query_unalerted_nearby_tics,
+    run_blind_ctoi_sweep,
+)
+from src.lightcurve_scanner import (
+    scan_tic_lightcurve,
+)
+
+
+def _make_synthetic_transit_lc(
+    period_days: float = 10.0,
+    t0_days: float = 2.0,
+    duration_hours: float = 2.4,
+    depth_ppm: float = 3000.0,
+    baseline_days: float = 60.0,
+    cadence_minutes: float = 10.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a deterministic synthetic light curve with box-shaped planetary transits."""
+    rng = np.random.default_rng(42)
+    step_days = cadence_minutes / (24.0 * 60.0)
+    t = np.arange(0.0, baseline_days, step_days)
+    y = 1.0 + rng.normal(0.0, 0.00025, size=len(t))
+
+    half_dur_days = (duration_hours / 24.0) * 0.5
+    phase = ((t - t0_days + 0.5 * period_days) % period_days) - 0.5 * period_days
+    in_transit = np.abs(phase) <= half_dur_days
+    y[in_transit] -= depth_ppm / 1e6
+    return t, y
+
+
+def test_run_bls_on_lightcurve_recovers_synthetic_planet() -> None:
+    t, y = _make_synthetic_transit_lc(
+        period_days=12.5,
+        t0_days=3.1,
+        duration_hours=2.4,
+        depth_ppm=3500.0,
+        baseline_days=75.0,
+    )
+    res = run_bls_on_lightcurve(time_days=t, flux=y, min_period=1.0, max_period=40.0)
+
+    assert res["bls_status"] == "ok"
+    assert res["bls_verified"] is True
+    assert abs(res["bls_period_days"] - 12.5) / 12.5 < 0.01
+    assert res["bls_t0"] is not None
+    assert res["bls_sde"] >= 7.0
+    assert 2500.0 <= res["bls_depth_ppm"] <= 4500.0
+
+
+def test_run_bls_on_lightcurve_insufficient_cadences() -> None:
+    t = np.linspace(0.0, 5.0, 20)
+    y = np.ones_like(t)
+    res = run_bls_on_lightcurve(time_days=t, flux=y)
+
+    assert res["bls_status"] == "insufficient_cadences"
+    assert res["bls_verified"] is False
+    assert res["bls_period_days"] is None
+    assert res["bls_t0"] is None
+
+
+def test_scan_tic_lightcurve_detects_integer_harmonic_match(tmp_path) -> None:
+    t, y = _make_synthetic_transit_lc(period_days=10.0, baseline_days=60.0)
+
+    fake_lc = MagicMock()
+    fake_lc.time.value = t
+    fake_lc.flux.value = y
+
+    fake_stitched = MagicMock()
+    fake_stitched.remove_nans.return_value = fake_stitched
+    fake_stitched.remove_outliers.return_value = fake_stitched
+    fake_stitched.bin.return_value = fake_stitched
+    fake_stitched.flatten.return_value = fake_lc
+
+    fake_collection = MagicMock()
+    fake_collection.__len__.return_value = 2
+    fake_collection.stitch.return_value = fake_stitched
+
+    fake_search = MagicMock()
+    fake_search.__len__.return_value = 2
+    fake_search.author = np.array(["SPOC", "SPOC"])
+    fake_search.__getitem__.return_value = fake_search
+    fake_search.download_all.return_value = fake_collection
+
+    # Catalog reports 4x harmonic (40.0d) of the true 10.0d signal
+    with patch("src.lightcurve_scanner.lk.search_lightcurve", return_value=fake_search):
+        res = scan_tic_lightcurve(
+            tic_id="123456789",
+            catalog_period=40.0,
+            cache_dir=tmp_path,
+            max_sectors=2,
+        )
+
+    assert res["tic_id"] == "123456789"
+    assert res["bls_verified"] is True
+    assert res["period_match_catalog"] is True
+    assert res["period_harmonic_multiple"] == 4
+
+
+def test_query_unalerted_nearby_tics_filters_known_stars(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cache_dir = tmp_path / "data" / "bronze" / "tic_pool_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / "tic_d100_teff3900_tmag12.5_14.5.parquet"
+
+    raw_tic_df = pd.DataFrame({
+        "tic_id": ["111", "222", "333"],
+        "Tmag": [12.6, 12.7, 12.8],
+        "Teff": [3500.0, 3600.0, 3700.0],
+        "rad": [0.45, 0.50, 0.40],
+        "d": [45.0, 55.0, 65.0],
+    })
+    raw_tic_df.to_parquet(cache_file, index=False)
+
+    known_toi_df = pd.DataFrame({"tic_id": ["111"]})
+    known_conf_df = pd.DataFrame({"tic_id": ["333"]})
+
+    def _fake_read_silver(table_name: str, silver_bucket: str | None = None) -> pd.DataFrame:
+        if table_name == "tess_candidates":
+            return known_toi_df
+        return known_conf_df
+
+    with patch("src.ctoi_discovery.read_latest_silver_parquet", side_effect=_fake_read_silver):
+        unalerted = query_unalerted_nearby_tics(limit=10)
+
+    assert list(unalerted["tic_id"]) == ["222"]
+    assert "st_tmag" in unalerted.columns
+    assert "sy_dist" in unalerted.columns
+
+
+def test_check_odd_even_transit_consistency_and_plot(tmp_path) -> None:
+    t, y = _make_synthetic_transit_lc(
+        period_days=10.0,
+        t0_days=2.5,
+        duration_hours=2.4,
+        depth_ppm=3000.0,
+        baseline_days=80.0,
+    )
+
+    fake_lc = MagicMock()
+    fake_lc.time.value = t
+    fake_lc.flux.value = y
+
+    fake_stitched = MagicMock()
+    fake_stitched.remove_nans.return_value = fake_stitched
+    fake_stitched.remove_outliers.return_value = fake_stitched
+    fake_stitched.bin.return_value = fake_stitched
+    fake_stitched.flatten.return_value = fake_lc
+
+    fake_collection = MagicMock()
+    fake_collection.__len__.return_value = 3
+    fake_collection.stitch.return_value = fake_stitched
+
+    fake_search = MagicMock()
+    fake_search.__len__.return_value = 3
+    fake_search.author = np.array(["SPOC", "SPOC", "SPOC"])
+    fake_search.__getitem__.return_value = fake_search
+    fake_search.download_all.return_value = fake_collection
+
+    plot_dir = tmp_path / "plots"
+    with patch("src.ctoi_discovery.lk.search_lightcurve", return_value=fake_search):
+        ratio = check_odd_even_transit_consistency(
+            tic_id="987654321",
+            period_days=10.0,
+            duration_hours=2.4,
+            t0_days=2.5,
+            plot_dir=plot_dir,
+            cache_dir=tmp_path,
+        )
+
+    assert ratio is not None
+    assert ratio >= 0.85
+    assert (plot_dir / "TIC_987654321_folded.png").exists()
+
+
+def test_run_blind_ctoi_sweep_flags_valid_and_rejects_eb(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    targets_df = pd.DataFrame({
+        "tic_id": ["501", "502"],
+        "st_tmag": [12.8, 13.0],
+        "st_teff": [3600.0, 3550.0],
+        "st_rad": [0.45, 0.50],
+        "sy_dist": [50.0, 60.0],
+    })
+
+    def _fake_scan(tic_id: str, catalog_period=None, max_sectors: int = 3):
+        if tic_id == "501":
+            # Valid planetary transit (2,500 ppm)
+            return {
+                "tic_id": "501",
+                "sectors_analyzed": 3,
+                "period_match_catalog": None,
+                "period_harmonic_multiple": None,
+                "bls_status": "ok",
+                "bls_period_days": 11.2,
+                "bls_t0": 1500.5,
+                "bls_duration_hours": 2.2,
+                "bls_depth_ppm": 2500.0,
+                "bls_sde": 11.4,
+                "bls_verified": True,
+            }
+        # Deep eclipsing binary false positive (45,000 ppm > 10,000 ppm ceiling)
+        return {
+            "tic_id": "502",
+            "sectors_analyzed": 2,
+            "period_match_catalog": None,
+            "period_harmonic_multiple": None,
+            "bls_status": "ok",
+            "bls_period_days": 4.5,
+            "bls_t0": 1501.0,
+            "bls_duration_hours": 3.0,
+            "bls_depth_ppm": 45000.0,
+            "bls_sde": 18.2,
+            "bls_verified": True,
+        }
+
+    with (
+        patch("src.ctoi_discovery.query_unalerted_nearby_tics", return_value=targets_df),
+        patch("src.ctoi_discovery.scan_tic_lightcurve", side_effect=_fake_scan),
+        patch("src.ctoi_discovery.check_odd_even_transit_consistency", return_value=0.92),
+    ):
+        csv_path = run_blind_ctoi_sweep(limit=2)
+
+    out_df = pd.read_csv(csv_path)
+    row_501 = out_df[out_df["tic_id"] == 501].iloc[0]
+    row_502 = out_df[out_df["tic_id"] == 502].iloc[0]
+
+    assert bool(row_501["is_ctoi_candidate"]) is True
+    assert row_501["est_pl_rade"] == 2.45
+    assert bool(row_502["is_ctoi_candidate"]) is False
