@@ -389,6 +389,19 @@ def scan_silver_habitable_zone(
     local_path = out_dir / "tess_hz_vetted.parquet"
     enriched_df.to_parquet(local_path, index=False, compression="snappy")
 
+    # Export human-readable vetted summary CSV to Gold layer for GitHub & quick inspection
+    gold_dir = Path("data/gold") / f"ingest_date={snapshot_date}"
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    gold_csv_path = gold_dir / "hz_vetted_candidates.csv"
+    enriched_df.to_csv(gold_csv_path, index=False)
+    logger.info("Saved Gold vetted summary CSV: %s", gold_csv_path)
+
+    gold_bucket = os.getenv("GOLD_BUCKET_NAME", "").strip()
+    if gold_bucket:
+        gold_s3_key = f"vetting_reports/ingest_date={snapshot_date}/hz_vetted_candidates.csv"
+        boto3.client("s3").upload_file(str(gold_csv_path), gold_bucket, gold_s3_key)
+        logger.info("Uploaded Gold vetted summary CSV to s3://%s/%s", gold_bucket, gold_s3_key)
+
     if target_bucket:
         s3_key = f"tess_hz_vetted/ingest_date={snapshot_date}/tess_hz_vetted.parquet"
         boto3.client("s3").upload_file(str(local_path), target_bucket, s3_key)
@@ -398,6 +411,7 @@ def scan_silver_habitable_zone(
 
     logger.info("Saved BLS-enriched Silver Parquet: %s", local_path)
     return str(local_path)
+
 
 
 
