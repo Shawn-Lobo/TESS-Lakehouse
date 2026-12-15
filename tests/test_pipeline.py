@@ -479,7 +479,7 @@ def test_run_blind_ctoi_sweep_flags_valid_and_rejects_eb(tmp_path, monkeypatch) 
         "sy_dist": [50.0, 60.0],
     })
 
-    def _fake_scan(tic_id: str, catalog_period=None, max_sectors: int = 3):
+    def _fake_scan(tic_id: str, catalog_period=None, max_sectors: int = 3, return_lightcurve: bool = False):
         if tic_id == "501":
             # Valid planetary transit (2,500 ppm)
             return {

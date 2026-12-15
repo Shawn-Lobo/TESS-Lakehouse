@@ -156,12 +156,72 @@ def run_bls_on_lightcurve(
     }
 
 
+def fetch_and_prepare_lightcurve(
+    tic_id: str | int,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    max_sectors: int = 3,
+) -> dict[str, Any]:
+    """Download TESS light curves from MAST and return stitched, binned, flattened arrays."""
+    clean_tic = str(tic_id).strip().removeprefix("TIC").strip()
+    target_label = f"TIC {clean_tic}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        search = lk.search_lightcurve(target_label, mission="TESS")
+        if len(search) == 0:
+            logger.info("No TESS light curves found on MAST for %s", target_label)
+            return {"tic_id": clean_tic, "sectors_analyzed": 0, "status": "no_mast_data"}
+
+        spoc_subset = search[search.author == "SPOC"]
+        official_subset = search[np.isin(search.author, ["SPOC", "TESS-SPOC", "QLP"])]
+        if len(spoc_subset) > 0:
+            selected = spoc_subset[:max_sectors]
+        elif len(official_subset) > 0:
+            selected = official_subset[:max_sectors]
+        else:
+            selected = search[:max_sectors]
+
+        lc_collection = selected.download_all(download_dir=str(cache_dir))
+        if lc_collection is None or len(lc_collection) == 0:
+            return {"tic_id": clean_tic, "sectors_analyzed": 0, "status": "download_empty"}
+
+        stitched = (
+            lc_collection.stitch()
+            .remove_nans()
+            .remove_outliers(sigma=5.0)
+            .bin(time_bin_size=10 * u.minute)
+        )
+        flat_lc = stitched.flatten(window_length=401)
+        return {
+            "tic_id": clean_tic,
+            "sectors_analyzed": len(selected),
+            "status": "ok",
+            "time_days": np.asarray(flat_lc.time.value, dtype=float),
+            "flux": np.asarray(flat_lc.flux.value, dtype=float),
+        }
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        TimeoutError,
+        RemoteServiceError,
+        LightkurveError,
+    ) as exc:
+        logger.warning("MAST light-curve download failed for %s: %s", target_label, exc)
+        return {
+            "tic_id": clean_tic,
+            "sectors_analyzed": 0,
+            "status": f"error: {type(exc).__name__}",
+        }
+
 
 def scan_tic_lightcurve(
     tic_id: str | int,
     catalog_period: float | None = None,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     max_sectors: int = 3,
+    return_lightcurve: bool = False,
 ) -> dict[str, Any]:
     """Download TESS light curves from MAST for a TIC ID, detrend, and run BLS."""
     clean_tic = str(tic_id).strip().removeprefix("TIC").strip()
@@ -254,13 +314,17 @@ def scan_tic_lightcurve(
             else:
                 period_match = False
 
-        return {
+        result: dict[str, Any] = {
             "tic_id": clean_tic,
             "sectors_analyzed": len(selected),
             "period_match_catalog": period_match,
             "period_harmonic_multiple": harmonic_ratio,
             **bls_metrics,
         }
+        if return_lightcurve:
+            result["_flat_time"] = np.asarray(flat_lc.time.value, dtype=float)
+            result["_flat_flux"] = np.asarray(flat_lc.flux.value, dtype=float)
+        return result
 
         
 

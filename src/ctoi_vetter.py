@@ -34,9 +34,12 @@ import socket
 import ssl
 import sys
 import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
 
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*')
+
+
 
 import time as wall_time
 import urllib.error
@@ -83,6 +86,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 GOLD_DIR = DATA_DIR / "gold"
 MAST_CACHE_DIR = DATA_DIR / "bronze" / "mast_cache"
+
+EXOFOP_CACHE_PATH = DATA_DIR / "bronze" / "exofop_ctoi_cache.csv"
+EXOFOP_CACHE_TTL_SEC = 24 * 3600  # 24 hours
 
 RESULTS_FILENAME = "ctoi_vetted_results.csv"
 DISCOVERIES_FILENAME = "ctoi_discoveries.csv"
@@ -167,6 +173,7 @@ class VettingOutcome:
     epochs: list[EpochResult]
     checks: dict[str, CheckResult]
     verdict: str
+    detrended_sectors: list[SectorData] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -458,18 +465,29 @@ def refine_ephemeris(time, flux, ephem: Ephemeris, n_period: int = 41, n_t0: int
 
     baseline = float(np.median(flux))
     sigma = _robust_sigma(flux)
+    if sigma <= 0:
+        return Ephemeris(period=ephem.period, t0=t0_mid, duration=ephem.duration, depth=ephem.depth)
+
     half = 0.5 * ephem.duration
+    shifts = np.linspace(-half, half, n_t0)
+    t0_grid = t0_mid + shifts
     best = (-np.inf, ephem.period, t0_mid)
+
     for p in np.linspace(ephem.period - dp, ephem.period + dp, n_period):
-        for shift in np.linspace(-half, half, n_t0):
-            t0 = t0_mid + shift
-            intr = np.abs(_phase(time, p, t0)) <= half
-            n = int(intr.sum())
-            if n < 3:
-                continue
-            snr = (baseline - float(flux[intr].mean())) / (sigma / math.sqrt(n))
-            if snr > best[0]:
-                best = (snr, float(p), float(t0))
+        # Broadcast (n_t0, N) phase offsets for this period in one vectorized pass
+        dt = ((time[None, :] - t0_grid[:, None] + 0.5 * p) % p) - 0.5 * p
+        intr = np.abs(dt) <= half
+        counts = intr.sum(axis=1)
+        valid = counts >= 3
+        if not np.any(valid):
+            continue
+        sums = np.where(intr, flux[None, :], 0.0).sum(axis=1)
+        means = np.divide(sums, counts, out=np.full(n_t0, baseline), where=valid)
+        snrs = np.where(valid, (baseline - means) / (sigma / np.sqrt(np.maximum(counts, 1))), -np.inf)
+        idx = int(np.argmax(snrs))
+        if float(snrs[idx]) > best[0]:
+            best = (float(snrs[idx]), float(p), float(t0_grid[idx]))
+
     return Ephemeris(period=best[1], t0=best[2], duration=ephem.duration, depth=ephem.depth)
 
 
@@ -600,14 +618,29 @@ def centroid_check(
 # ---------------------------------------------------------------------------
 # 6. ExoFOP public CTOI check + TIC contamination
 # ---------------------------------------------------------------------------
-def fetch_exofop_ctoi_table(url: str = EXOFOP_CTOI_URL, timeout: int = EXOFOP_TIMEOUT) -> pd.DataFrame:
+def fetch_exofop_ctoi_table(
+    url: str = EXOFOP_CTOI_URL,
+    timeout: int = EXOFOP_TIMEOUT,
+    cache_path: Path | None = EXOFOP_CACHE_PATH,
+    ttl_sec: float = EXOFOP_CACHE_TTL_SEC,
+    refresh: bool = False,
+) -> pd.DataFrame:
     import certifi
+
+    if cache_path is not None and not refresh and cache_path.exists():
+        age_sec = wall_time.time() - cache_path.stat().st_mtime
+        if age_sec < ttl_sec:
+            return pd.read_csv(cache_path)
 
     ctx = ssl.create_default_context(cafile=certifi.where())
     req = urllib.request.Request(url, headers={"User-Agent": "TESS-Lakehouse/1.0"})
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
-    return pd.read_csv(io.StringIO(raw))
+    df = pd.read_csv(io.StringIO(raw))
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(cache_path, index=False)
+    return df
 
 
 def exofop_check(table: pd.DataFrame, tic_id: int, period: float, tol: float = EXOFOP_PERIOD_TOLERANCE) -> CheckResult:
@@ -905,8 +938,8 @@ def vet_candidate(
     statuses = [c.status for c in checks.values()]
     verdict = "FAIL" if "fail" in statuses else "REVIEW" if "review" in statuses else "PASS"
     row = build_result_row(tic_id, period, t0, ephem, detr, latest, stack_snr, checks, verdict, extras or {})
-    return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict)
-
+    return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict, detrended_sectors=detr)
+_ORIG_VET_CANDIDATE = vet_candidate
 
 def build_result_row(tic_id, in_period, in_t0, ephem, sectors, latest, stack_snr, checks, verdict, extras) -> dict:
     row: dict = {
@@ -1100,9 +1133,10 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
     written.append(results_path)
     if make_plots and outcome.verdict != "FAIL":
         plots = gold_dir / "plots"
-        detr_view = [detrend_sector(s, outcome.ephemeris) for s in outcome.sectors]
+        detr_view = outcome.detrended_sectors or [detrend_sector(s, outcome.ephemeris) for s in outcome.sectors]
         written.append(plot_sector_overview(tic, detr_view, outcome.epochs, outcome.ephemeris, plots / f"TIC{tic}_sectors.png"))
         written.append(plot_transit_grid(tic, detr_view, outcome.epochs, outcome.ephemeris, outcome.checks, plots / f"TIC{tic}_transits.png"))
+
     if outcome.verdict == "PASS":
         dossier = gold_dir / f"ctoi_dossier_TIC{tic}.md"
         dossier.write_text(build_dossier(outcome, extras), encoding="utf-8")
@@ -1211,6 +1245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-exofop", action="store_true")
     p.add_argument("--skip-contamination", action="store_true")
     p.add_argument("--revet-all", action="store_true", help="Re-vet candidates already present in ctoi_vetted_results.csv")
+    p.add_argument("--refresh-exofop", action="store_true", help="Force re-download of the ExoFOP CTOI table")
+
 
     return p.parse_args(argv)
 
@@ -1232,7 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
     exofop_table = None
     if not args.skip_exofop:
         try:
-            exofop_table = fetch_exofop_ctoi_table()
+            exofop_table = fetch_exofop_ctoi_table(refresh=args.refresh_exofop)
             print(f"Loaded ExoFOP CTOI table ({len(exofop_table)} rows)", flush=True)
         except (urllib.error.URLError, OSError, TimeoutError, ImportError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
             print(f"[warn] ExoFOP table unavailable, checks will be REVIEW: {exc}", flush=True)
@@ -1240,34 +1276,54 @@ def main(argv: list[str] | None = None) -> int:
 
     summary: list[tuple[int, str]] = []
     start = wall_time.time()
-    for i, tgt in enumerate(targets, 1):
-        elapsed = wall_time.time() - start
-        eta = elapsed / (i - 1) * (len(targets) - i + 1) if i > 1 else float("nan")
-        print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta:.0f}s)", flush=True)
-        try:
-            outcome = vet_candidate(
-                tgt.tic_id,
-                tgt.period,
-                tgt.t0,
-                duration_hours=args.duration_hours,
-                max_sectors=args.max_sectors,
-                edge_trim_days=args.edge_trim_days,
-                refine=not args.no_refine,
-                skip_exofop=args.skip_exofop,
-                skip_contamination=args.skip_contamination,
-                exofop_table=exofop_table,
-                extras=tgt.extras,
-            )
-        except (VettingError, OSError, ValueError, RuntimeError) as exc:
-            print(f"  [error] TIC {tgt.tic_id}: {exc}", flush=True)
-            summary.append((tgt.tic_id, "ERROR"))
-            continue
-        for name, chk in outcome.checks.items():
-            print(f"    {name:<18} {chk.status.upper():<6} {chk.detail}", flush=True)
-        write_outputs(outcome, tgt.extras, gold_dir, make_plots=not args.no_plots)  # saved after every star
-        print(f"  -> verdict: {outcome.verdict}", flush=True)
-        summary.append((tgt.tic_id, outcome.verdict))
+    use_prefetch = vet_candidate is _ORIG_VET_CANDIDATE and len(targets) > 1
+    prefetch_workers = min(4, len(targets))
 
+    def _prefetch_sectors(tic_val: int) -> list[SectorData]:
+        return download_sectors(tic_val, max_sectors=args.max_sectors)
+
+    with ThreadPoolExecutor(max_workers=max(1, prefetch_workers)) as io_pool:
+        futures: dict[int, Future[list[SectorData]]] = {}
+        if use_prefetch:
+            for pre_idx in range(prefetch_workers):
+                futures[pre_idx] = io_pool.submit(_prefetch_sectors, targets[pre_idx].tic_id)
+
+        for i, tgt in enumerate(targets, 1):
+            cur_idx = i - 1
+            if use_prefetch:
+                next_idx = cur_idx + prefetch_workers
+                if next_idx < len(targets):
+                    futures[next_idx] = io_pool.submit(_prefetch_sectors, targets[next_idx].tic_id)
+
+            elapsed = wall_time.time() - start
+            eta = elapsed / (i - 1) * (len(targets) - i + 1) if i > 1 else float("nan")
+            print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta:.0f}s)", flush=True)
+            try:
+                prefetched = futures.pop(cur_idx).result() if use_prefetch else None
+                outcome = vet_candidate(
+                    tgt.tic_id,
+                    tgt.period,
+                    tgt.t0,
+                    sectors=prefetched,
+                    duration_hours=args.duration_hours,
+                    max_sectors=args.max_sectors,
+                    edge_trim_days=args.edge_trim_days,
+                    refine=not args.no_refine,
+                    skip_exofop=args.skip_exofop,
+                    skip_contamination=args.skip_contamination,
+                    exofop_table=exofop_table,
+                    extras=tgt.extras,
+                )
+            except (VettingError, OSError, ValueError, RuntimeError) as exc:
+                print(f"  [error] TIC {tgt.tic_id}: {exc}", flush=True)
+                summary.append((tgt.tic_id, "ERROR"))
+                continue
+            for name, chk in outcome.checks.items():
+                print(f"    {name:<18} {chk.status.upper():<6} {chk.detail}", flush=True)
+            write_outputs(outcome, tgt.extras, gold_dir, make_plots=not args.no_plots)  # saved after every star
+            print(f"  -> verdict: {outcome.verdict}", flush=True)
+            summary.append((tgt.tic_id, outcome.verdict))
+    
     n_pass = sum(1 for _, v in summary if v == "PASS")
     n_review = sum(1 for _, v in summary if v == "REVIEW")
     n_fail = sum(1 for _, v in summary if v == "FAIL")

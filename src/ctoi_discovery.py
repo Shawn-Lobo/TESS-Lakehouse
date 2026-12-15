@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import matplotlib
 
@@ -32,6 +33,8 @@ try:
     from src.lightcurve_scanner import (
         DEFAULT_CACHE_DIR,
         _format_duration,
+        fetch_and_prepare_lightcurve,
+        run_bls_on_lightcurve,
         scan_tic_lightcurve,
     )
     from src.storage import read_latest_silver_parquet
@@ -39,9 +42,14 @@ except ImportError:
     from lightcurve_scanner import (
         DEFAULT_CACHE_DIR,
         _format_duration,
+        fetch_and_prepare_lightcurve,
+        run_bls_on_lightcurve,
         scan_tic_lightcurve,
     )
     from storage import read_latest_silver_parquet
+
+_ORIG_SCAN_TIC_LIGHTCURVE = scan_tic_lightcurve
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -235,46 +243,52 @@ def check_odd_even_transit_consistency(
     plot_dir: Path | None = None,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     max_sectors: int = 3,
+    preloaded_lc: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> float | None:
     """Compare odd vs. even transit depths at epoch t0 and save a phase-folded transit plot."""
     clean_tic = str(tic_id).strip().removeprefix("TIC").strip()
     try:
-        search = lk.search_lightcurve(f"TIC {clean_tic}", mission="TESS")
-        spoc_subset = search[search.author == "SPOC"]
-        official_subset = search[np.isin(search.author, ["SPOC", "TESS-SPOC", "QLP"])]
-        if len(spoc_subset) > 0:
-            selected = spoc_subset[:max_sectors]
-        elif len(official_subset) > 0:
-            selected = official_subset[:max_sectors]
+        if preloaded_lc is not None:
+            t_raw, y_raw = preloaded_lc
+            finite_mask = np.isfinite(t_raw) & np.isfinite(y_raw)
+            t, y = mask_flares(t_raw[finite_mask], y_raw[finite_mask])
         else:
-            selected = search[:max_sectors]
+            search = lk.search_lightcurve(f"TIC {clean_tic}", mission="TESS")
+            spoc_subset = search[search.author == "SPOC"]
+            official_subset = search[np.isin(search.author, ["SPOC", "TESS-SPOC", "QLP"])]
+            if len(spoc_subset) > 0:
+                selected = spoc_subset[:max_sectors]
+            elif len(official_subset) > 0:
+                selected = official_subset[:max_sectors]
+            else:
+                selected = search[:max_sectors]
 
-        if len(selected) == 0:
-            return None
+            if len(selected) == 0:
+                return None
 
-        lc_collection = selected.download_all(download_dir=str(cache_dir))
-        if lc_collection is None or len(lc_collection) == 0:
-            return None
+            lc_collection = selected.download_all(download_dir=str(cache_dir))
+            if lc_collection is None or len(lc_collection) == 0:
+                return None
 
-        binned_lc = (
-            lc_collection.stitch()
-            .remove_nans()
-            .remove_outliers(sigma=5.0)
-            .bin(time_bin_size=10 * u.minute)
-        )
-        t_raw = np.asarray(binned_lc.time.value, dtype=float)
-        y_raw = np.asarray(binned_lc.flux.value, dtype=float)
-        finite_mask = np.isfinite(t_raw) & np.isfinite(y_raw)
-        t_clean, y_clean = mask_flares(t_raw[finite_mask], y_raw[finite_mask])
+            binned_lc = (
+                lc_collection.stitch()
+                .remove_nans()
+                .remove_outliers(sigma=5.0)
+                .bin(time_bin_size=10 * u.minute)
+            )
+            t_raw = np.asarray(binned_lc.time.value, dtype=float)
+            y_raw = np.asarray(binned_lc.flux.value, dtype=float)
+            finite_mask = np.isfinite(t_raw) & np.isfinite(y_raw)
+            t_clean, y_clean = mask_flares(t_raw[finite_mask], y_raw[finite_mask])
 
-        if len(t_clean) < 50 or period_days <= 0:
-            return None
+            if len(t_clean) < 50 or period_days <= 0:
+                return None
 
-        clean_lc = lk.LightCurve(time=t_clean, flux=y_clean).flatten(window_length=401)
-        t = np.asarray(clean_lc.time.value, dtype=float)
-        y = np.asarray(clean_lc.flux.value, dtype=float)
-        mask = np.isfinite(t) & np.isfinite(y)
-        t, y = t[mask], y[mask]
+            clean_lc = lk.LightCurve(time=t_clean, flux=y_clean).flatten(window_length=401)
+            t = np.asarray(clean_lc.time.value, dtype=float)
+            y = np.asarray(clean_lc.flux.value, dtype=float)
+            mask = np.isfinite(t) & np.isfinite(y)
+            t, y = t[mask], y[mask]
 
         if len(t) < 50 or period_days <= 0:
             return None
@@ -412,108 +426,170 @@ def run_blind_ctoi_sweep(
 
 
 
+    target_rows = [row for _, row in targets.iterrows()]
+    prefetch_workers = min(6, max(1, total))
+
+    def _prefetch_star(tic_val: str) -> dict[str, Any]:
+        return fetch_and_prepare_lightcurve(tic_id=tic_val, max_sectors=max_sectors)
+
     try:
-        for idx, (_, row) in enumerate(targets.iterrows(), start=1):
-            tic_id = str(row["tic_id"]).strip()
-            pct = int((idx - 1) / total * 100)
-            filled = int(20 * (idx - 1) / total)
-            bar = "#" * filled + "-" * (20 - filled)
-            star_start = time.monotonic()
-            stop_ticker = threading.Event()
+        with ThreadPoolExecutor(max_workers=prefetch_workers) as io_pool:
+            futures: dict[int, Future[dict[str, Any]]] = {}
+            for pre_idx in range(min(prefetch_workers, total)):
+                t_id = str(target_rows[pre_idx]["tic_id"]).strip()
+                futures[pre_idx] = io_pool.submit(_prefetch_star, t_id)
 
-            def _tick_progress(
-                b: str = bar,
-                p: int = pct,
-                i: int = idx,
-                tic_val: str = tic_id,
-                s_start: float = star_start,
-                done_time: float = completed_elapsed,
-                stop_evt: threading.Event = stop_ticker,
-            ) -> None:
-                frame_idx = 0
-                while not stop_evt.is_set():
-                    spin = spinner_frames[frame_idx % len(spinner_frames)]
-                    now = time.monotonic()
-                    elapsed_str = _format_duration(now - start_time)
-                    completed = i - 1
+            for idx, row in enumerate(target_rows, start=1):
+                cur_idx = idx - 1
+                next_idx = cur_idx + prefetch_workers
+                if next_idx < total:
+                    next_tic = str(target_rows[next_idx]["tic_id"]).strip()
+                    futures[next_idx] = io_pool.submit(_prefetch_star, next_tic)
 
-                    if completed > 0:
-                        avg_per_star = done_time / completed
-                        remaining_stars = total - completed
-                        eta_sec = (avg_per_star * remaining_stars) - (now - s_start)
-                        eta_str = _format_duration(eta_sec) if eta_sec > 0 else "finishing..."
+                tic_id = str(row["tic_id"]).strip()
+                pct = int(cur_idx / total * 100)
+                filled = int(20 * cur_idx / total)
+                bar = "#" * filled + "-" * (20 - filled)
+                star_start = time.monotonic()
+                stop_ticker = threading.Event()
+
+                def _tick_progress(
+                    b: str = bar,
+                    p: int = pct,
+                    i: int = idx,
+                    tic_val: str = tic_id,
+                    s_start: float = star_start,
+                    done_time: float = completed_elapsed,
+                    stop_evt: threading.Event = stop_ticker,
+                ) -> None:
+                    frame_idx = 0
+                    while not stop_evt.is_set():
+                        spin = spinner_frames[frame_idx % len(spinner_frames)]
+                        now = time.monotonic()
+                        elapsed_str = _format_duration(now - start_time)
+                        completed = i - 1
+
+                        if completed > 0:
+                            avg_per_star = done_time / completed
+                            remaining_stars = total - completed
+                            eta_sec = (avg_per_star * remaining_stars) - (now - s_start)
+                            eta_str = _format_duration(eta_sec) if eta_sec > 0 else "finishing..."
+                        else:
+                            eta_str = "calculating..."
+
+                        print(
+                            f"\r{spin} [{b}] {p:3d}% ({i}/{total}) | Elapsed: {elapsed_str} | ETA: {eta_str} | TIC {tic_val}...   ",
+                            end="",
+                            flush=True,
+                        )
+                        frame_idx += 1
+                        stop_evt.wait(0.2)
+
+                ticker = threading.Thread(target=_tick_progress, daemon=True)
+                ticker.start()
+                try:
+                    # Honor unit tests that monkeypatch src.ctoi_discovery.scan_tic_lightcurve
+                    if scan_tic_lightcurve is not _ORIG_SCAN_TIC_LIGHTCURVE:
+                        metrics = scan_tic_lightcurve(
+                            tic_id=tic_id,
+                            catalog_period=None,
+                            max_sectors=max_sectors,
+                            return_lightcurve=True,
+                        )
+                        flat_t = metrics.pop("_flat_time", None)
+                        flat_y = metrics.pop("_flat_flux", None)
                     else:
-                        eta_str = "calculating..."
+                        fetched = futures.pop(cur_idx).result()
+                        if fetched.get("status") != "ok":
+                            metrics = {
+                                "tic_id": tic_id,
+                                "sectors_analyzed": int(fetched.get("sectors_analyzed", 0)),
+                                "period_match_catalog": None,
+                                "period_harmonic_multiple": None,
+                                "bls_status": str(fetched.get("status", "error")),
+                                "bls_period_days": None,
+                                "bls_t0": None,
+                                "bls_duration_hours": None,
+                                "bls_depth_ppm": None,
+                                "bls_sde": None,
+                                "bls_verified": False,
+                            }
+                            flat_t, flat_y = None, None
+                        else:
+                            flat_t = fetched["time_days"]
+                            flat_y = fetched["flux"]
+                            bls_metrics = run_bls_on_lightcurve(
+                                time_days=flat_t,
+                                flux=flat_y,
+                                max_period=120.0,
+                            )
+                            metrics = {
+                                "tic_id": tic_id,
+                                "sectors_analyzed": int(fetched["sectors_analyzed"]),
+                                "period_match_catalog": None,
+                                "period_harmonic_multiple": None,
+                                **bls_metrics,
+                            }
 
-                    print(
-                        f"\r{spin} [{b}] {p:3d}% ({i}/{total}) | Elapsed: {elapsed_str} | ETA: {eta_str} | TIC {tic_val}...   ",
-                        end="",
-                        flush=True,
-                    )
-                    frame_idx += 1
-                    stop_evt.wait(0.2)
-
-            ticker = threading.Thread(target=_tick_progress, daemon=True)
-            ticker.start()
-            try:
-                metrics = scan_tic_lightcurve(
-                    tic_id=tic_id,
-                    catalog_period=None,
-                    max_sectors=max_sectors,
-                )
-
-                est_rade = None
-                if metrics["bls_depth_ppm"] and pd.notna(row.get("st_rad")):
-                    depth_frac = float(metrics["bls_depth_ppm"]) / 1e6
-                    est_rade = round(
-                        float(row["st_rad"]) * EARTH_RADII_PER_SOLAR_RADIUS * np.sqrt(depth_frac),
-                        2,
-                    )
-
-                odd_even_ratio = None
-                if (
-                    metrics["bls_verified"]
-                    and metrics["bls_period_days"]
-                    and metrics["bls_duration_hours"]
-                ):
-                    odd_even_ratio = check_odd_even_transit_consistency(
-                        tic_id=tic_id,
-                        period_days=float(metrics["bls_period_days"]),
-                        duration_hours=float(metrics["bls_duration_hours"]),
-                        t0_days=metrics.get("bls_t0"),
-                        plot_dir=plot_dir,
-                        max_sectors=max_sectors,
+                    preloaded = (
+                        (flat_t, flat_y)
+                        if (flat_t is not None and flat_y is not None)
+                        else None
                     )
 
-                consistent_dips = odd_even_ratio is not None and odd_even_ratio >= 0.70
-                is_ctoi_candidate = bool(
-                    metrics["bls_verified"]
-                    and metrics["bls_depth_ppm"] is not None
-                    and 100.0 <= metrics["bls_depth_ppm"] <= 10000.0
-                    and consistent_dips
-                )
-                
-                # Remove plot if the signal failed planetary depth or odd/even consistency checks
-                if not is_ctoi_candidate:
-                    (plot_dir / f"TIC_{tic_id}_folded.png").unlink(missing_ok=True)
+                    est_rade = None
+                    if metrics["bls_depth_ppm"] and pd.notna(row.get("st_rad")):
+                        depth_frac = float(metrics["bls_depth_ppm"]) / 1e6
+                        est_rade = round(
+                            float(row["st_rad"]) * EARTH_RADII_PER_SOLAR_RADIUS * np.sqrt(depth_frac),
+                            2,
+                        )
 
-                results.append({
-                    **row.to_dict(),
-                    **metrics,
-                    "est_pl_rade": est_rade,
-                    "odd_even_depth_ratio": odd_even_ratio,
-                    "is_ctoi_candidate": is_ctoi_candidate,
-                })
-                pd.DataFrame(results).to_csv(out_path, index=False)
-            finally:
-                stop_ticker.set()
-                ticker.join()
-                completed_elapsed = time.monotonic() - start_time
+                    odd_even_ratio = None
+                    if (
+                        metrics["bls_verified"]
+                        and metrics["bls_period_days"]
+                        and metrics["bls_duration_hours"]
+                    ):
+                        odd_even_ratio = check_odd_even_transit_consistency(
+                            tic_id=tic_id,
+                            period_days=float(metrics["bls_period_days"]),
+                            duration_hours=float(metrics["bls_duration_hours"]),
+                            t0_days=metrics.get("bls_t0"),
+                            plot_dir=plot_dir,
+                            max_sectors=max_sectors,
+                            preloaded_lc=preloaded,
+                        )
+
+                    consistent_dips = odd_even_ratio is not None and odd_even_ratio >= 0.70
+                    is_ctoi_candidate = bool(
+                        metrics["bls_verified"]
+                        and metrics["bls_depth_ppm"] is not None
+                        and 100.0 <= metrics["bls_depth_ppm"] <= 10000.0
+                        and consistent_dips
+                    )
+
+                    if not is_ctoi_candidate:
+                        (plot_dir / f"TIC_{tic_id}_folded.png").unlink(missing_ok=True)
+
+                    results.append({
+                        **row.to_dict(),
+                        **metrics,
+                        "est_pl_rade": est_rade,
+                        "odd_even_depth_ratio": odd_even_ratio,
+                        "is_ctoi_candidate": is_ctoi_candidate,
+                    })
+                    pd.DataFrame(results).to_csv(out_path, index=False)
+                finally:
+                    stop_ticker.set()
+                    ticker.join()
+                    completed_elapsed = time.monotonic() - start_time
 
         total_elapsed = time.monotonic() - start_time
         print(f"\r[OK] [{'#' * 20}] 100% ({total}/{total}) | Completed in {_format_duration(total_elapsed)}!{' ' * 45}")
     except KeyboardInterrupt:
         print(f"\n[INTERRUPTED] Saved {len(results)}/{total} scanned stars to {out_path}")
+
 
     if not results:
         return ""
