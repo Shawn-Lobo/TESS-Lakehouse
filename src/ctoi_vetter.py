@@ -263,7 +263,7 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
         table = result.table
         for i in range(len(result)):
             sector = int(table["sequence_number"][i])
-            if sector > 500:
+            if sector > 200:
                 continue
             try:
                 exptime = float(table["exptime"][i])
@@ -324,10 +324,64 @@ def mask_high_scatter(sd: SectorData, chunk_days: float = 0.25, factor: float = 
     bad = jitters[jitters > factor * median_jitter].index.to_numpy()
     return _subset(sd, ~np.isin(bins, bad))
 
+def mask_flares(
+    sd: SectorData,
+    window_days: float = 0.5,
+    sigma_upper: float = 3.5,
+    pad_before: int = 1,
+    pad_after: int = 3,
+    n_iter: int = 3,
+) -> SectorData:
+    """Iteratively mask positive stellar flare spikes and their decay tails before detrending."""
+    if sd.time.size < 20:
+        return sd
+
+    keep = np.ones(sd.time.size, dtype=bool)
+    cadence = _median_cadence(sd.time)
+    win_pts = max(round(window_days / cadence), 5)
+    if win_pts % 2 == 0:
+        win_pts += 1
+
+    for idx in split_orbits(sd.time):
+        if idx.size < 20:
+            continue
+        orbit_keep = np.ones(idx.size, dtype=bool)
+        f_orbit = sd.flux[idx]
+
+        for _ in range(n_iter):
+            valid = np.where(orbit_keep)[0]
+            if valid.size < 10:
+                break
+            size = min(win_pts, valid.size if valid.size % 2 == 1 else valid.size - 1)
+            if size < 3:
+                break
+            half = size // 2
+            padded = np.pad(f_orbit[valid], half, mode="edge")
+            windows = np.lib.stride_tricks.sliding_window_view(padded, size)
+            smooth = np.median(windows, axis=-1)
+            baseline = np.interp(np.arange(idx.size), valid, smooth)
+            resid = f_orbit - baseline
+            sigma = _robust_sigma(resid[orbit_keep])
+            if sigma <= 0:
+                break
+
+            spike_pos = np.where(orbit_keep & (resid > sigma_upper * sigma))[0]
+            if spike_pos.size == 0:
+                break
+            for offset in range(-pad_before, pad_after + 1):
+                shifted = spike_pos + offset
+                in_bounds = (shifted >= 0) & (shifted < idx.size)
+                orbit_keep[shifted[in_bounds]] = False
+
+        keep[idx] = orbit_keep
+
+    return _subset(sd, keep)
+
+
 
 
 def clean_sector(sd: SectorData, trim_days: float) -> SectorData:
-    return mask_high_scatter(trim_sector_edges(sd, trim_days))
+    return mask_flares(mask_high_scatter(trim_sector_edges(sd, trim_days)))
 
 
 def detrend_sector(sd: SectorData, ephem: Ephemeris, window_days: float = 1.0) -> SectorData:
@@ -679,12 +733,16 @@ def odd_even_and_secondary_check(
     ephem: Ephemeris,
 ) -> CheckResult:
     """Verify odd vs. even transit depth consistency and check for secondary eclipses at phase 0.5."""
-    odd_depths = [e.depth_ppm for e in epochs if e.status in ("dip", "flat") and (e.epoch % 2 != 0) and np.isfinite(e.depth_ppm)]
-    even_depths = [e.depth_ppm for e in epochs if e.status in ("dip", "flat") and (e.epoch % 2 == 0) and np.isfinite(e.depth_ppm)]
-
-    odd_med = float(np.median(odd_depths)) if odd_depths else 0.0
-    even_med = float(np.median(even_depths)) if even_depths else 0.0
-    oe_ratio = (min(odd_med, even_med) / max(odd_med, even_med)) if max(odd_med, even_med) > 0 else 1.0
+    odd_depths = [
+        e.depth_ppm
+        for e in epochs
+        if e.status in ("dip", "flat") and (e.epoch % 2 != 0) and np.isfinite(e.depth_ppm)
+    ]
+    even_depths = [
+        e.depth_ppm
+        for e in epochs
+        if e.status in ("dip", "flat") and (e.epoch % 2 == 0) and np.isfinite(e.depth_ppm)
+    ]
 
     # Check phase 0.5 +/- half_dur for a secondary eclipse
     sec_dips: list[np.ndarray] = []
@@ -693,7 +751,10 @@ def odd_even_and_secondary_check(
     for sd in detrended:
         phase = ((sd.time - ephem.t0) % ephem.period) / ephem.period
         sec_mask = np.abs(phase - 0.5) * ephem.period <= half_dur
-        oot_mask = (np.abs(((sd.time - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period) > half_dur) & (~sec_mask)
+        oot_mask = (
+            np.abs(((sd.time - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period)
+            > half_dur
+        ) & (~sec_mask)
         if np.any(sec_mask):
             sec_dips.append(1.0 - sd.flux[sec_mask])
         if np.any(oot_mask):
@@ -707,12 +768,40 @@ def odd_even_and_secondary_check(
         if sigma > 0 and sec_vals.size > 0:
             sec_snr = float(np.nanmedian(sec_vals)) / (sigma / math.sqrt(sec_vals.size))
 
+    if sec_snr >= 4.0:
+        return CheckResult(
+            "fail",
+            f"secondary eclipse detected at phase 0.5 (SNR {sec_snr:.1f} >= 4.0)",
+            {"odd_even_ratio": np.nan, "secondary_eclipse_snr": round(sec_snr, 2)},
+        )
+
+    if not odd_depths or not even_depths:
+        return CheckResult(
+            "review",
+            f"insufficient odd/even epochs ({len(odd_depths)} odd, {len(even_depths)} even)",
+            {"odd_even_ratio": np.nan, "secondary_eclipse_snr": round(sec_snr, 2)},
+        )
+
+    odd_med = float(np.median(odd_depths))
+    even_med = float(np.median(even_depths))
+    denom = max(odd_med, even_med)
+    oe_ratio = (min(odd_med, even_med) / denom) if denom > 0 else 0.0
+
     metrics = {"odd_even_ratio": round(oe_ratio, 3), "secondary_eclipse_snr": round(sec_snr, 2)}
     if len(odd_depths) >= 2 and len(even_depths) >= 2 and oe_ratio < 0.70:
-        return CheckResult("fail", f"odd/even depth mismatch (ratio {oe_ratio:.2f} < 0.70); likely 2xP eclipsing binary", metrics)
-    if sec_snr >= 4.0:
-        return CheckResult("fail", f"secondary eclipse detected at phase 0.5 (SNR {sec_snr:.1f} >= 4.0)", metrics)
+        return CheckResult(
+            "fail",
+            f"odd/even depth mismatch (ratio {oe_ratio:.2f} < 0.70); likely 2xP eclipsing binary",
+            metrics,
+        )
+    if oe_ratio < 0:
+        return CheckResult(
+            "review",
+            f"negative odd/even depth ratio ({oe_ratio:.2f}); noisy baseline in one parity",
+            metrics,
+        )
     return CheckResult("pass", f"odd/even ratio {oe_ratio:.2f} and no secondary eclipse (SNR {sec_snr:.1f})", metrics)
+
 
 
 def _safe_float(x) -> float | None:
@@ -1179,10 +1268,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  -> verdict: {outcome.verdict}", flush=True)
         summary.append((tgt.tic_id, outcome.verdict))
 
-    print("\nSummary:")
-    for tic, verdict in summary:
-        print(f"  TIC {tic}: {verdict}")
-    print(f"Results: {gold_dir / RESULTS_FILENAME}")
+    n_pass = sum(1 for _, v in summary if v == "PASS")
+    n_review = sum(1 for _, v in summary if v == "REVIEW")
+    n_fail = sum(1 for _, v in summary if v == "FAIL")
+    n_error = sum(1 for _, v in summary if v == "ERROR")
+    n_vetted = n_pass + n_review + n_fail
+
+    non_fail = [(tid, v) for tid, v in summary if v in ("PASS", "REVIEW")]
+    err_suffix = f", ERROR: {n_error}" if n_error else ""
+    print(f"Summary ({n_vetted} vetted this run — PASS: {n_pass}, REVIEW: {n_review}, FAIL: {n_fail}{err_suffix}):")
+    if non_fail:
+        for tid, v in non_fail:
+            print(f"  TIC {tid}: {v}")
+    else:
+        print("  None (all candidates failed)")
+
+
     
     from src.ctoi_tracker import update_ctoi_ledger
 

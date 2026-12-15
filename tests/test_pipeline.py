@@ -976,3 +976,161 @@ def test_ctoi_vetter_fails_when_zero_clean_transit_windows_observed():
     assert outcome.checks["epoch_consistency"].status == "fail"
     assert outcome.verdict == "FAIL"
 
+
+from src import ctoi_vetter as vet
+
+
+def test_mask_flares_strips_flare_tail_but_keeps_transit():
+    rng = np.random.default_rng(42)
+    cadence = 10.0 / 1440.0  # 10-minute cadence
+    time = np.arange(1450.0, 1462.0, cadence)
+    flux = 1.0 + rng.normal(0.0, 0.0005, size=time.size)
+
+    # Inject a genuine 4000 ppm box transit around t = 1453.0
+    transit_mask = np.abs(time - 1453.0) <= 0.04
+    flux[transit_mask] -= 0.004
+
+    # Inject an impulsive stellar flare + exponential decay tail around t = 1458.4
+    flare_idx = int(np.argmin(np.abs(time - 1458.4)))
+    flux[flare_idx] += 0.025
+    flux[flare_idx + 1] += 0.014
+    flux[flare_idx + 2] += 0.007
+
+    sd = vet.SectorData(
+        sector=5,
+        author="SPOC",
+        time=time,
+        flux=flux,
+        flux_err=np.full_like(flux, 0.0005),
+    )
+    cleaned = vet.mask_flares(sd)
+    removed = np.setdiff1d(time, cleaned.time)
+    
+    if not np.any(
+        np.isclose(
+            removed,
+            time[flare_idx],
+            atol=1e-6,
+            rtol=0
+        )
+    ):
+        pytest.fail(
+            f"n_removed={removed.size}, removed={removed[:10]}, "
+            f"flare_t={time[flare_idx]}, "
+            f"flux_peak={sd.flux[flare_idx]:.6f}"
+        )
+
+
+    
+    # Flare peak and immediate decay cadences should be masked out
+    for offset in (0, 1, 2):
+        assert not np.any(
+            np.isclose(
+                cleaned.time,
+                time[flare_idx + offset],
+                atol=1e-6,
+                rtol=0
+            )
+        )
+
+
+    # All genuine transit cadences must remain intact
+    assert np.sum(np.abs(cleaned.time - 1453.0) <= 0.04) == np.sum(transit_mask)
+
+
+
+def test_odd_even_and_secondary_check_edge_cases():
+    rng = np.random.default_rng(7)
+    time = np.arange(1450.0, 1463.0, 10.0 / 1440.0)
+    flux = 1.0 + rng.normal(0.0, 0.0004, size=time.size)
+    sd = vet.SectorData(5, "SPOC", time, flux, np.full_like(flux, 0.0004))
+    ephem = vet.Ephemeris(period=5.0, t0=1451.0, duration=2.0 / 24.0, depth=0.003)
+
+    # 1. Single-epoch detection (1 odd, 0 even) -> REVIEW with NaN ratio
+    single_odd = [vet.EpochResult(5, 1, 1456.0, 12, 12, 3000.0, 8.5, "dip")]
+    res_single = vet.odd_even_and_secondary_check([sd], single_odd, ephem)
+    assert res_single.status == "review"
+    assert "insufficient odd/even epochs" in res_single.detail
+    assert np.isnan(res_single.metrics["odd_even_ratio"])
+
+    # 2. Odd/even depth mismatch across multiple epochs -> FAIL (2xP eclipsing binary)
+    eb_epochs = [
+        vet.EpochResult(5, 1, 1451.0, 12, 12, 4000.0, 10.0, "dip"),
+        vet.EpochResult(5, 2, 1456.0, 12, 12, 1500.0, 4.0, "dip"),
+        vet.EpochResult(5, 3, 1461.0, 12, 12, 4100.0, 10.2, "dip"),
+        vet.EpochResult(5, 4, 1466.0, 12, 12, 1400.0, 3.8, "dip"),
+    ]
+    res_eb = vet.odd_even_and_secondary_check([sd], eb_epochs, ephem)
+    assert res_eb.status == "fail"
+    assert "odd/even depth mismatch" in res_eb.detail
+
+    # 3. Single-epoch target with a deep secondary eclipse at phase 0.5 -> FAIL
+    flux_sec = flux.copy()
+    phase = ((time - ephem.t0) % ephem.period) / ephem.period
+    sec_mask = np.abs(phase - 0.5) * ephem.period <= 0.5 * ephem.duration
+    flux_sec[sec_mask] -= 0.005
+    sd_sec = vet.SectorData(5, "SPOC", time, flux_sec, np.full_like(flux_sec, 0.0004))
+    res_sec = vet.odd_even_and_secondary_check([sd_sec], single_odd, ephem)
+    assert res_sec.status == "fail"
+    assert "secondary eclipse" in res_sec.detail
+
+
+def test_main_summary_filters_fails_and_counts_vetted(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(vet, "GOLD_DIR", tmp_path)
+
+    targets = [
+        vet.Target(100001, 5.0, 1451.0, {}),
+        vet.Target(100002, 6.0, 1452.0, {}),
+        vet.Target(100003, 7.0, 1453.0, {}),
+    ]
+    monkeypatch.setattr(vet, "build_targets", lambda args: targets)
+
+    verdict_map = {100001: "FAIL", 100002: "REVIEW", 100003: "PASS"}
+
+    def fake_vet_candidate(tic_id, period, t0, **kwargs):
+        v = verdict_map[tic_id]
+        ephem = vet.Ephemeris(period=period, t0=t0, duration=0.1, depth=0.002)
+        row = {
+            "tic_id": tic_id,
+            "input_period": period,
+            "verdict": v,
+            "vetted_on": "2026-12-15",
+            "refined_period": period,
+            "refined_t0_btjd": t0,
+            "refined_t0_bjd": t0 + vet.BTJD_OFFSET,
+            "duration_hr": 2.4,
+            "depth_ppm": 2000.0,
+            "stacked_snr": 10.0,
+            "n_sectors": 1,
+            "sectors": "5",
+        }
+        return vet.VettingOutcome(row, ephem, [], [], {"check": vet.CheckResult(v.lower(), "ok")}, v)
+
+    monkeypatch.setattr(vet, "vet_candidate", fake_vet_candidate)
+
+    import src.ctoi_tracker as tracker
+
+    monkeypatch.setattr(
+        tracker,
+        "update_ctoi_ledger",
+        lambda: {
+            "total_scanned": 500,
+            "flagged_candidates": 115,
+            "total_vetted": 115,
+            "vetted_pass": 1,
+            "vetted_review": 4,
+            "vetted_fail": 110,
+            "pending_vetting": 0,
+        },
+    )
+
+    rc = vet.main(["--skip-exofop", "--skip-contamination", "--no-plots"])
+    assert rc == 0
+
+    out = capsys.readouterr().out
+    assert "Summary (3 vetted this run \u2014 PASS: 1, REVIEW: 1, FAIL: 1):" in out
+    assert "TIC 100002: REVIEW" in out
+    assert "TIC 100003: PASS" in out
+    assert "TIC 100001: FAIL" not in out
+
+
