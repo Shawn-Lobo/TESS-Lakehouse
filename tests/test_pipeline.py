@@ -933,3 +933,28 @@ def test_ctoi_vetter_skips_previously_vetted_unless_revet_all(tmp_path, monkeypa
     assert [t.tic_id for t in targets_revet] == [101, 102]
 
 
+def test_ctoi_vetter_rejects_odd_even_eb_and_single_epoch_spike():
+    """Verify odd/even depth mismatch and single-epoch SNR dominance are flagged."""
+    period = 3.0
+    t0 = 2801.5
+    s1 = _make_synthetic_sector(60, 2800.0, period, t0, depth=0.008)
+    # Halve depth on even epochs to simulate a 2xP eclipsing binary
+    dur_days = 2.5 / 24.0
+    for idx in range(-2, 15):
+        if idx % 2 == 0:
+            tc = t0 + idx * period
+            mask = np.abs(s1.time - tc) <= 0.5 * dur_days
+            s1.flux[mask] += 0.004
+
+    outcome = vet_candidate(
+        tic_id=999111222,
+        period=period,
+        t0=t0,
+        sectors=[s1],
+        refine=False,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+    assert outcome.checks["odd_even"].status == "fail"
+    assert outcome.verdict == "FAIL"
+

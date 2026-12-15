@@ -263,6 +263,8 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
         table = result.table
         for i in range(len(result)):
             sector = int(table["sequence_number"][i])
+            if sector > 500:
+                continue
             try:
                 exptime = float(table["exptime"][i])
             except (KeyError, ValueError, TypeError):
@@ -628,6 +630,87 @@ def duty_cycle_check(
         )
     return CheckResult("pass", f"duty cycle {duty:.1%} within Keplerian limit", metrics)
 
+def transit_shape_and_dominance_check(
+    detrended: list[SectorData],
+    epochs: list[EpochResult],
+    ephem: Ephemeris,
+) -> CheckResult:
+    """Reject V-shaped grazing eclipses and single-epoch noise spikes."""
+    in_core: list[np.ndarray] = []
+    in_full: list[np.ndarray] = []
+    half_dur = 0.5 * ephem.duration
+    core_half = 0.2 * ephem.duration
+
+    for sd in detrended:
+        dt = ((sd.time - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period
+        full_mask = np.abs(dt) <= half_dur
+        core_mask = np.abs(dt) <= core_half
+        if np.any(full_mask):
+            in_full.append(1.0 - sd.flux[full_mask])
+        if np.any(core_mask):
+            in_core.append(1.0 - sd.flux[core_mask])
+
+    if not in_full or not in_core:
+        return CheckResult("review", "insufficient in-transit points for shape check", {})
+
+    mean_depth = float(np.nanmedian(np.concatenate(in_full)))
+    core_depth = float(np.nanmedian(np.concatenate(in_core)))
+    ratio = (core_depth / mean_depth) if mean_depth > 0 else 0.0
+
+    # Single-epoch dominance check (prevents 1 outlier dip from driving stacked SNR)
+    dip_snrs = [max(0.0, e.snr) for e in epochs if e.status == "dip"]
+    total_snr_sq = sum(s * s for s in dip_snrs)
+    max_share = (max(s * s for s in dip_snrs) / total_snr_sq) if (dip_snrs and total_snr_sq > 0) else 0.0
+
+    metrics = {"core_to_mean_depth_ratio": round(ratio, 3), "max_epoch_snr_share": round(max_share, 3)}
+    if max_share > 0.50 and len(dip_snrs) >= 2:
+        return CheckResult("fail", f"single epoch drives {max_share:.0%} of stacked SNR (outlier spike)", metrics)
+    if ratio > 1.45:
+        return CheckResult("review", f"V-shaped profile (core/mean depth ratio {ratio:.2f} > 1.45); possible grazing EB", metrics)
+    return CheckResult("pass", f"U/box-shaped profile (ratio {ratio:.2f}) and balanced epoch SNRs", metrics)
+
+
+def odd_even_and_secondary_check(
+    detrended: list[SectorData],
+    epochs: list[EpochResult],
+    ephem: Ephemeris,
+) -> CheckResult:
+    """Verify odd vs. even transit depth consistency and check for secondary eclipses at phase 0.5."""
+    odd_depths = [e.depth_ppm for e in epochs if e.status in ("dip", "flat") and (e.epoch % 2 != 0) and np.isfinite(e.depth_ppm)]
+    even_depths = [e.depth_ppm for e in epochs if e.status in ("dip", "flat") and (e.epoch % 2 == 0) and np.isfinite(e.depth_ppm)]
+
+    odd_med = float(np.median(odd_depths)) if odd_depths else 0.0
+    even_med = float(np.median(even_depths)) if even_depths else 0.0
+    oe_ratio = (min(odd_med, even_med) / max(odd_med, even_med)) if max(odd_med, even_med) > 0 else 1.0
+
+    # Check phase 0.5 +/- half_dur for a secondary eclipse
+    sec_dips: list[np.ndarray] = []
+    oot_flux: list[np.ndarray] = []
+    half_dur = 0.5 * ephem.duration
+    for sd in detrended:
+        phase = ((sd.time - ephem.t0) % ephem.period) / ephem.period
+        sec_mask = np.abs(phase - 0.5) * ephem.period <= half_dur
+        oot_mask = (np.abs(((sd.time - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period) > half_dur) & (~sec_mask)
+        if np.any(sec_mask):
+            sec_dips.append(1.0 - sd.flux[sec_mask])
+        if np.any(oot_mask):
+            oot_flux.append(sd.flux[oot_mask])
+
+    sec_snr = 0.0
+    if sec_dips and oot_flux:
+        sec_vals = np.concatenate(sec_dips)
+        oot_vals = np.concatenate(oot_flux)
+        sigma = _robust_sigma(oot_vals)
+        if sigma > 0 and sec_vals.size > 0:
+            sec_snr = float(np.nanmedian(sec_vals)) / (sigma / math.sqrt(sec_vals.size))
+
+    metrics = {"odd_even_ratio": round(oe_ratio, 3), "secondary_eclipse_snr": round(sec_snr, 2)}
+    if len(odd_depths) >= 2 and len(even_depths) >= 2 and oe_ratio < 0.70:
+        return CheckResult("fail", f"odd/even depth mismatch (ratio {oe_ratio:.2f} < 0.70); likely 2xP eclipsing binary", metrics)
+    if sec_snr >= 4.0:
+        return CheckResult("fail", f"secondary eclipse detected at phase 0.5 (SNR {sec_snr:.1f} >= 4.0)", metrics)
+    return CheckResult("pass", f"odd/even ratio {oe_ratio:.2f} and no secondary eclipse (SNR {sec_snr:.1f})", metrics)
+
 
 def _safe_float(x) -> float | None:
     try:
@@ -704,6 +787,8 @@ def vet_candidate(
     epochs = evaluate_epochs(detr, ephem)
     checks: dict[str, CheckResult] = {
         "duty_cycle": duty_cycle_check(ephem, extras),
+        "transit_shape": transit_shape_and_dominance_check(detr, epochs, ephem),
+        "odd_even": odd_even_and_secondary_check(detr, epochs, ephem),
         "epoch_consistency": summarise_epochs(epochs),
         "out_of_sample": out_of_sample_check(epochs, latest),
         "centroid": centroid_check(cleaned, epochs, ephem),
@@ -999,6 +1084,25 @@ def build_targets(args: argparse.Namespace) -> list[Target]:
                     print(f"Skipping {skipped} previously vetted target(s) (pass --revet-all to re-run).", flush=True)
         return targets
 
+    # Manual --tic-id mode
+    if len(args.tic_id) == 1 and args.period is not None and args.t0 is not None:
+        extras = {}
+        if table is not None:
+            tic_col = _first_col(table.columns, TIC_COLUMNS)
+            if tic_col:
+                match = table[pd.to_numeric(table[tic_col], errors="coerce") == args.tic_id[0]]
+                if not match.empty:
+                    r = match.iloc[0]
+                    extras = {k: r[k] for k in CONTEXT_COLUMNS if k in table.columns and pd.notna(r[k])}
+        return [Target(args.tic_id[0], float(args.period), float(args.t0), extras)]
+
+    if table is None:
+        raise VettingError(f"No {DISCOVERIES_FILENAME} found to look up --tic-id; also pass --period and --t0")
+    all_targets = {t.tic_id: t for t in targets_from_discoveries(table, only_candidates=False)}
+    missing = [tid for tid in args.tic_id if tid not in all_targets]
+    if missing:
+        raise VettingError(f"TIC ID(s) {missing} not found in {csv_path}; pass --period and --t0 explicitly")
+    return [all_targets[tid] for tid in args.tic_id]
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Automated deep CTOI candidate vetter")
