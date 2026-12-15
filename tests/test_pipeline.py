@@ -891,3 +891,45 @@ def test_ctoi_funnel_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
     assert csv_out.exists()
     assert md_out.exists()
     assert "TESS-Lakehouse Global CTOI Discovery & Vetting Funnel" in md_out.read_text(encoding="utf-8")
+
+from src.ctoi_vetter import build_targets, parse_args
+
+
+def test_ctoi_vetter_skips_previously_vetted_unless_revet_all(tmp_path, monkeypatch):
+    """Verify build_targets skips already-vetted TICs by default and includes them with --revet-all."""
+    monkeypatch.chdir(tmp_path)
+    gold_root = tmp_path / "data" / "gold"
+    day1 = gold_root / "ingest_date=2026-12-14"
+    day1.mkdir(parents=True)
+
+    disc_csv = day1 / "ctoi_discoveries.csv"
+    pd.DataFrame(
+        {
+            "tic_id": ["101", "102"],
+            "bls_period_days": [3.5, 5.2],
+            "bls_t0": [2800.1, 2801.4],
+            "is_ctoi_candidate": [True, True],
+        }
+    ).to_csv(disc_csv, index=False)
+
+    # Mark TIC 101 as already vetted
+    pd.DataFrame({"tic_id": ["101"], "verdict": ["FAIL"]}).to_csv(
+        day1 / "ctoi_vetted_results.csv", index=False
+    )
+
+    monkeypatch.setattr("src.ctoi_vetter.GOLD_DIR", gold_root)
+    monkeypatch.setattr("src.ctoi_vetter.find_latest_discoveries_csv", lambda: disc_csv)
+    monkeypatch.setattr(
+        "src.ctoi_vetter.load_previously_vetted_tics",
+        lambda: set(pd.read_csv(day1 / "ctoi_vetted_results.csv")["tic_id"].astype(int)),
+    )
+
+    # Default run skips TIC 101 and keeps only TIC 102
+    targets_default = build_targets(parse_args([]))
+    assert [t.tic_id for t in targets_default] == [102,]
+
+    # --revet-all restores both TIC 101 and TIC 102
+    targets_revet = build_targets(parse_args(["--revet-all"]))
+    assert [t.tic_id for t in targets_revet] == [101, 102]
+
+

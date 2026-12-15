@@ -939,8 +939,9 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
 # ---------------------------------------------------------------------------
 # Intake + CLI
 # ---------------------------------------------------------------------------
-def find_latest_discoveries_csv(gold_root: Path = GOLD_DIR) -> Path | None:
-    candidates = sorted(gold_root.glob(f"ingest_date=*/{DISCOVERIES_FILENAME}"))
+def find_latest_discoveries_csv(gold_root: Path | None = None) -> Path | None:
+    root = gold_root or GOLD_DIR
+    candidates = sorted(root.glob(f"ingest_date=*/{DISCOVERIES_FILENAME}"))
     return candidates[-1] if candidates else None
 
 
@@ -966,10 +967,11 @@ def targets_from_discoveries(df: pd.DataFrame, only_candidates: bool = True) -> 
     return targets
 
 
-def load_previously_vetted_tics(gold_root: Path = GOLD_DIR) -> set[int]:
+def load_previously_vetted_tics(gold_root: Path | None = None) -> set[int]:
     """Collect all tic_id values already written to any ctoi_vetted_results.csv."""
+    root = gold_root or GOLD_DIR
     vetted: set[int] = set()
-    for path in gold_root.glob(f"ingest_date=*/{RESULTS_FILENAME}"):
+    for path in root.glob(f"ingest_date=*/{RESULTS_FILENAME}"):
         try:
             df = pd.read_csv(path, usecols=["tic_id"])
             vetted.update(pd.to_numeric(df["tic_id"], errors="coerce").dropna().astype(int))
