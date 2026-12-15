@@ -73,7 +73,7 @@ def query_unalerted_nearby_tics(
     bronze_bucket: str | None = None,
     silver_bucket: str | None = None,
     refresh_catalog: bool = False,
-    skip_scanned: bool = False,
+    skip_scanned: bool = True,
 ) -> pd.DataFrame:
     """Query fainter FFI M/K dwarfs in TIC (cached in local & S3 Bronze) with NO known TOIs/planets."""
     DEFAULT_TIC_POOL_DIR.mkdir(parents=True, exist_ok=True)
@@ -299,7 +299,7 @@ def run_blind_ctoi_sweep(
     silver_bucket: str | None = None,
     gold_bucket: str | None = None,
     refresh_catalog: bool = False,
-    skip_scanned: bool = False,
+    skip_scanned: bool = True,
 ) -> str:
     """Batch-scan unalerted FFI TIC stars for novel Community TOI (CTOI) candidates."""
     snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -485,9 +485,9 @@ def run_blind_ctoi_sweep(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Blind TESS Community TOI (CTOI) Discovery Sweep")
     parser.add_argument(
-        "--skip-scanned",
+        "--rescan-all",
         action="store_true",
-        help="Skip TIC IDs already present in previous ctoi_discoveries.csv files",
+        help="Re-scan TIC IDs already present in previous ctoi_discoveries.csv files",
     )
 
     parser.add_argument(
@@ -548,7 +548,7 @@ def main() -> None:
         max_tmag=args.max_tmag,
         bronze_bucket=args.bronze_bucket,
         refresh_catalog=args.refresh_catalog,
-        skip_scanned=args.skip_scanned,
+        skip_scanned=not args.rescan_all,
     )
 
 

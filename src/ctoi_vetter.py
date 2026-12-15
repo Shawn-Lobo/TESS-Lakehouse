@@ -966,6 +966,18 @@ def targets_from_discoveries(df: pd.DataFrame, only_candidates: bool = True) -> 
     return targets
 
 
+def load_previously_vetted_tics(gold_root: Path = GOLD_DIR) -> set[int]:
+    """Collect all tic_id values already written to any ctoi_vetted_results.csv."""
+    vetted: set[int] = set()
+    for path in gold_root.glob(f"ingest_date=*/{RESULTS_FILENAME}"):
+        try:
+            df = pd.read_csv(path, usecols=["tic_id"])
+            vetted.update(pd.to_numeric(df["tic_id"], errors="coerce").dropna().astype(int))
+        except (OSError, ValueError, KeyError, pd.errors.EmptyDataError):
+            continue
+    return vetted
+
+
 def build_targets(args: argparse.Namespace) -> list[Target]:
     csv_path = Path(args.input_csv) if args.input_csv else find_latest_discoveries_csv()
     table = pd.read_csv(csv_path) if csv_path and csv_path.exists() else None
@@ -974,20 +986,16 @@ def build_targets(args: argparse.Namespace) -> list[Target]:
         if table is None:
             raise VettingError(f"No {DISCOVERIES_FILENAME} found under {GOLD_DIR}; run ctoi_discovery.py or pass --tic-id")
         print(f"Intake: {csv_path}", flush=True)
-        return targets_from_discoveries(table)
-
-    if len(args.tic_id) > 1 and (args.period or args.t0):
-        raise VettingError("--period/--t0 can only be combined with a single --tic-id")
-    known = {t.tic_id: t for t in targets_from_discoveries(table, only_candidates=False)} if table is not None else {}
-    targets = []
-    for tic in args.tic_id:
-        base = known.get(tic)
-        period = args.period if args.period else (base.period if base else None)
-        t0 = args.t0 if args.t0 else (base.t0 if base else None)
-        if period is None or t0 is None:
-            raise VettingError(f"TIC {tic}: no --period/--t0 given and not found in the discovery CSV")
-        targets.append(Target(tic, float(period), float(t0), base.extras if base else {}))
-    return targets
+        targets = targets_from_discoveries(table)
+        if not getattr(args, "revet_all", False):
+            already_vetted = load_previously_vetted_tics()
+            if already_vetted:
+                before = len(targets)
+                targets = [t for t in targets if t.tic_id not in already_vetted]
+                skipped = before - len(targets)
+                if skipped:
+                    print(f"Skipping {skipped} previously vetted target(s) (pass --revet-all to re-run).", flush=True)
+        return targets
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1004,6 +1012,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-plots", action="store_true")
     p.add_argument("--skip-exofop", action="store_true")
     p.add_argument("--skip-contamination", action="store_true")
+    p.add_argument("--revet-all", action="store_true", help="Re-vet candidates already present in ctoi_vetted_results.csv")
+
     return p.parse_args(argv)
 
 
