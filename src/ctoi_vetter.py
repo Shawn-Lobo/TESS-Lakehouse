@@ -1,0 +1,1081 @@
+"""Automated deep CTOI candidate vetter for TESS-Lakehouse.
+
+Takes candidates flagged ``is_ctoi_candidate == True`` by ``src/ctoi_discovery.py``
+(or a single manually specified target) and automates the manual vetting checks
+validated on TIC 320536559:
+
+1. Full-baseline multi-sector download (SPOC -> TESS-SPOC -> QLP, up to 15 sectors).
+2. Sector/orbit-edge trimming and high-scatter cadence masking, so momentum-dump
+   and pointing ramps (~13.7 d / ~27.4 d) cannot masquerade as transits.
+3. Individual un-folded epoch consistency (t0 + n * P) across every sector.
+4. Latest-sector out-of-sample verification (ephemeris fitted without that sector).
+5. Pixel-level centroid shift (mom_centr1 / mom_centr2, 21 arcsec per pixel).
+6. ExoFOP-TESS public CTOI claim check + TIC crowding / contamination check.
+7. Outputs: ctoi_vetted_results.csv, diagnostic PNGs, and an ExoFOP Markdown dossier.
+
+Usage:
+    python src/ctoi_vetter.py                         # vet all candidates in latest ctoi_discoveries.csv
+    python src/ctoi_vetter.py --limit 3
+    python src/ctoi_vetter.py --tic-id 320536559      # look up period/t0 in the discovery CSV
+    python src/ctoi_vetter.py --tic-id 320536559 --period 3.1415 --t0 2890.123
+
+All times are BTJD (BJD - 2457000.0). Heavy / network dependencies (lightkurve,
+astroquery, certifi, matplotlib, scipy, boto3) are imported lazily so the pure
+NumPy vetting logic can be unit-tested fully offline.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import math
+import os
+import socket
+import ssl
+import sys
+import warnings
+
+warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
+warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*')
+
+import time as wall_time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+BTJD_OFFSET = 2457000.0
+TESS_PIXEL_SCALE_ARCSEC = 21.0
+CENTROID_SHIFT_LIMIT_ARCSEC = 2.0
+DEFAULT_EDGE_TRIM_DAYS = 1.5
+DEFAULT_MAX_SECTORS = 15
+ORBIT_GAP_DAYS = 1.0
+MAST_SOCKET_TIMEOUT = 30
+AUTHOR_PREFERENCE = ("SPOC", "TESS-SPOC", "QLP")
+
+# Epoch classification thresholds
+DIP_SNR_MIN = 3.0
+DIP_DEPTH_FRACTION_MIN = 0.4
+FLAT_SIGNIFICANCE = 2.0
+MIN_TRANSIT_COVERAGE = 0.6
+MIN_DIPS_REQUIRED = 2
+MIN_DIP_FRACTION = 0.6
+OOS_MIN_DIP_FRACTION = 0.5
+DROPOUT_MIN_OBSERVED = 2
+
+# ExoFOP / contamination
+EXOFOP_CTOI_URL = "https://exofop.ipac.caltech.edu/tess/download_ctoi.php?sort=ctoi&output=csv"
+EXOFOP_TIMEOUT = 60
+EXOFOP_PERIOD_TOLERANCE = 0.02
+CONTAMINATION_RADIUS_ARCSEC = 42.0  # ~2 TESS pixels
+CONTAMINATION_QUERY_ARCSEC = 63.0  # ~3 TESS pixels
+CONTAMINATION_REVIEW_RATIO = 0.30
+MAX_TRANSIT_DUTY_CYCLE = 0.10  # Max duration / period before flagging rotational/ellipsoidal modulation
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+GOLD_DIR = DATA_DIR / "gold"
+MAST_CACHE_DIR = DATA_DIR / "bronze" / "mast_cache"
+
+RESULTS_FILENAME = "ctoi_vetted_results.csv"
+DISCOVERIES_FILENAME = "ctoi_discoveries.csv"
+
+TIC_COLUMNS = ("tic_id", "TIC", "tic", "ID")
+PERIOD_COLUMNS = ("bls_period", "period", "bls_period_days", "pl_orbper")
+T0_COLUMNS = ("bls_t0", "t0", "bls_t0_btjd")
+CONTEXT_COLUMNS = (
+    "Tmag",
+    "Teff",
+    "rad",
+    "mass",
+    "d",
+    "st_tmag",
+    "st_teff",
+    "st_rad",
+    "sy_dist",
+    "est_pl_rade",
+    "bls_sde",
+    "sde",
+    "odd_even_depth_ratio",
+)
+
+class VettingError(RuntimeError):
+    """Raised when a target cannot be vetted (e.g. no usable light curves)."""
+
+
+# ---------------------------------------------------------------------------
+# Data containers
+# ---------------------------------------------------------------------------
+@dataclass
+class SectorData:
+    sector: int
+    author: str
+    time: np.ndarray
+    flux: np.ndarray
+    flux_err: np.ndarray
+    centr1: np.ndarray | None = None
+    centr2: np.ndarray | None = None
+
+
+@dataclass
+class Ephemeris:
+    period: float
+    t0: float  # BTJD
+    duration: float  # days
+    depth: float  # fractional
+
+
+@dataclass
+class EpochResult:
+    sector: int
+    epoch: int
+    t_center: float
+    n_in: int
+    n_expected: int
+    depth_ppm: float
+    snr: float
+    status: str  # dip | flat | marginal | no_data
+
+
+@dataclass
+class CheckResult:
+    status: str  # pass | fail | review
+    detail: str = ""
+    metrics: dict = field(default_factory=dict)
+
+
+@dataclass
+class Target:
+    tic_id: int
+    period: float
+    t0: float
+    extras: dict = field(default_factory=dict)
+
+
+@dataclass
+class VettingOutcome:
+    row: dict
+    ephemeris: Ephemeris
+    sectors: list[SectorData]
+    epochs: list[EpochResult]
+    checks: dict[str, CheckResult]
+    verdict: str
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def _values(x) -> np.ndarray:
+    """Convert astropy Quantity / Time / masked arrays to a plain float ndarray."""
+    return np.asarray(np.ma.filled(getattr(x, "value", x), np.nan), dtype=float)
+
+
+def _phase(time: np.ndarray, period: float, t0: float) -> np.ndarray:
+    return ((time - t0 + 0.5 * period) % period) - 0.5 * period
+
+
+def _subset(sd: SectorData, mask: np.ndarray) -> SectorData:
+    return SectorData(
+        sector=sd.sector,
+        author=sd.author,
+        time=sd.time[mask],
+        flux=sd.flux[mask],
+        flux_err=sd.flux_err[mask],
+        centr1=None if sd.centr1 is None else sd.centr1[mask],
+        centr2=None if sd.centr2 is None else sd.centr2[mask],
+    )
+
+
+def _concat(sectors: list[SectorData]) -> tuple[np.ndarray, np.ndarray]:
+    time = np.concatenate([s.time for s in sectors])
+    flux = np.concatenate([s.flux for s in sectors])
+    order = np.argsort(time)
+    return time[order], flux[order]
+
+
+def _median_cadence(time: np.ndarray) -> float:
+    if time.size < 2:
+        return 2.0 / 1440.0
+    return float(np.median(np.diff(time)))
+
+
+def split_orbits(time: np.ndarray, gap_days: float = ORBIT_GAP_DAYS) -> list[np.ndarray]:
+    """Split a sector into orbit segments at data gaps > gap_days."""
+    if time.size == 0:
+        return []
+    breaks = np.where(np.diff(time) > gap_days)[0] + 1
+    return np.split(np.arange(time.size), breaks)
+
+
+def _window_masks(time: np.ndarray, t_center: float, duration: float):
+    """Return (in-transit mask, local out-of-transit baseline mask)."""
+    dt = np.abs(time - t_center)
+    in_transit = dt <= 0.5 * duration
+    width = max(2.0 * duration, 0.3)
+    baseline = (dt > duration) & (dt <= duration + width)
+    return in_transit, baseline
+
+
+def _bin_series(time: np.ndarray, flux: np.ndarray, width: float):
+    if time.size == 0:
+        return time, flux
+    idx = np.floor((time - time[0]) / width).astype(int)
+    df = pd.DataFrame({"i": idx, "t": time, "f": flux}).groupby("i").mean()
+    return df["t"].to_numpy(), df["f"].to_numpy()
+
+
+# ---------------------------------------------------------------------------
+# 1. Full-baseline multi-sector download
+# ---------------------------------------------------------------------------
+def _lc_to_sector_data(lc, sector: int, author: str) -> SectorData:
+    lc = lc.remove_nans().normalize()
+    time = _values(lc.time)
+    flux = _values(lc.flux)
+    flux_err = _values(lc.flux_err) if "flux_err" in lc.columns else np.zeros_like(flux)
+    c1 = _values(lc["mom_centr1"]) if "mom_centr1" in lc.columns else None
+    c2 = _values(lc["mom_centr2"]) if "mom_centr2" in lc.columns else None
+    return SectorData(sector, author, time, flux, flux_err, c1, c2)
+
+
+def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> list[SectorData]:
+    """Download one light curve per sector (SPOC -> TESS-SPOC -> QLP), newest sectors first."""
+    import lightkurve as lk
+
+    socket.setdefaulttimeout(MAST_SOCKET_TIMEOUT)
+    MAST_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    best: dict[int, tuple[tuple[int, float], str, object]] = {}
+    for rank, author in enumerate(AUTHOR_PREFERENCE):
+        try:
+            result = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author=author)
+        except (OSError, ValueError, RuntimeError, lk.LightkurveError) as exc:
+            print(f"  [warn] {author} search failed for TIC {tic_id}: {exc}", flush=True)
+            continue
+        if len(result) == 0:
+            continue
+        table = result.table
+        for i in range(len(result)):
+            sector = int(table["sequence_number"][i])
+            try:
+                exptime = float(table["exptime"][i])
+            except (KeyError, ValueError, TypeError):
+                exptime = 120.0
+            key = (rank, abs(exptime - 120.0))
+            if sector not in best or key < best[sector][0]:
+                best[sector] = (key, author, result[i])
+
+    if not best:
+        raise VettingError(f"No TESS light curves found on MAST for TIC {tic_id}")
+
+    chosen = sorted(best, reverse=True)[:max_sectors]
+    sectors: list[SectorData] = []
+    for sector in sorted(chosen):
+        _, author, row = best[sector]
+        try:
+            lc = row.download(download_dir=str(MAST_CACHE_DIR))
+        except (OSError, ValueError, RuntimeError, lk.LightkurveError) as exc:
+            print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
+            continue
+        if lc is None:
+            continue
+        sd = _lc_to_sector_data(lc, sector, author)
+        if sd.time.size >= 50:
+            sectors.append(sd)
+    if not sectors:
+        raise VettingError(f"All sector downloads failed for TIC {tic_id}")
+    return sectors
+
+
+# ---------------------------------------------------------------------------
+# 2. Edge trimming, scatter masking, detrending
+# ---------------------------------------------------------------------------
+def trim_sector_edges(sd: SectorData, trim_days: float = DEFAULT_EDGE_TRIM_DAYS) -> SectorData:
+    """Trim trim_days off the start/end of every orbit segment (capped at 25% of the segment)."""
+    keep = np.zeros(sd.time.size, dtype=bool)
+    for idx in split_orbits(sd.time):
+        if idx.size < 2:
+            continue
+        t = sd.time[idx]
+        span = t[-1] - t[0]
+        trim = min(trim_days, 0.25 * span)
+        keep[idx] = (t >= t[0] + trim) & (t <= t[-1] - trim)
+    return _subset(sd, keep)
+
+
+def mask_high_scatter(sd: SectorData, chunk_days: float = 0.25, factor: float = 5.0) -> SectorData:
+    """Drop quarter-day chunks whose point-to-point jitter exceeds factor x the median chunk jitter."""
+    if sd.time.size < 20:
+        return sd
+    bins = np.floor((sd.time - sd.time[0]) / chunk_days).astype(int)
+    diffs = np.r_[0.0, np.abs(np.diff(sd.flux))]
+    jitters = pd.Series(diffs).groupby(bins).median()
+    median_jitter = jitters.median()
+    if not np.isfinite(median_jitter) or median_jitter <= 0:
+        return sd
+    bad = jitters[jitters > factor * median_jitter].index.to_numpy()
+    return _subset(sd, ~np.isin(bins, bad))
+
+
+
+def clean_sector(sd: SectorData, trim_days: float) -> SectorData:
+    return mask_high_scatter(trim_sector_edges(sd, trim_days))
+
+
+def detrend_sector(sd: SectorData, ephem: Ephemeris, window_days: float = 1.0) -> SectorData:
+    """Divide out a running median computed on out-of-transit points only."""
+    from scipy.ndimage import median_filter
+
+    flux = sd.flux.copy()
+    trend = np.ones_like(flux)
+    cadence = _median_cadence(sd.time)
+    window_days = max(window_days, 3.0 * ephem.duration)
+    for idx in split_orbits(sd.time):
+        t, f = sd.time[idx], flux[idx]
+        if idx.size < 20:
+            trend[idx] = np.median(f)
+            continue
+        oot = np.abs(_phase(t, ephem.period, ephem.t0)) > ephem.duration
+        if oot.sum() < 20:
+            oot[:] = True
+        size = int(min(max(int(window_days / cadence), 3), oot.sum()))
+        smooth = median_filter(f[oot], size=size, mode="nearest")
+        trend[idx] = np.interp(t, t[oot], smooth)
+    out = _subset(sd, np.ones(sd.time.size, dtype=bool))
+    out.flux = flux / trend
+    out.flux_err = sd.flux_err / trend
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Box-model statistics, duration estimate, ephemeris refinement
+# ---------------------------------------------------------------------------
+def _robust_sigma(x: np.ndarray) -> float:
+    sigma = 1.4826 * float(np.median(np.abs(x - np.median(x))))
+    return sigma if sigma > 0 else float(np.std(x))
+
+
+def box_stats(time, flux, period, t0, duration) -> tuple[float, float, int]:
+    """Return (fractional depth, SNR, n in-transit cadences) of a box at (period, t0)."""
+    intr = np.abs(_phase(time, period, t0)) <= 0.5 * duration
+    n = int(intr.sum())
+    if n < 3 or n == flux.size:
+        return 0.0, 0.0, n
+    oot = flux[~intr]
+    sigma = _robust_sigma(oot)
+    depth = float(np.median(oot) - np.mean(flux[intr]))
+    snr = depth / (sigma / math.sqrt(n)) if sigma > 0 else 0.0
+    return depth, snr, n
+
+
+def estimate_duration(time, flux, period, t0, default: float = 2.5 / 24.0) -> tuple[float, float]:
+    """Pick the box duration (0.5-8 h) that maximises SNR at the fixed ephemeris."""
+    best_d, best_snr, best_depth = default, -np.inf, 0.0
+    for hours in (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0):
+        d = hours / 24.0
+        if d >= 0.25 * period:
+            continue
+        depth, snr, _ = box_stats(time, flux, period, t0, d)
+        if snr > best_snr:
+            best_d, best_snr, best_depth = d, snr, depth
+    return best_d, best_depth
+
+
+def refine_ephemeris(time, flux, ephem: Ephemeris, n_period: int = 41, n_t0: int = 21) -> Ephemeris:
+    """Small grid refinement of (P, t0) about the input ephemeris, anchored at mid-baseline.
+
+    The period step is bounded so the accumulated drift over the baseline never
+    exceeds half a transit duration; a refined solution is only used if it beats
+    the original SNR.
+    """
+    span = float(time.max() - time.min())
+    n_cycles = max(span / ephem.period, 1.0)
+    dp = min(0.5 * ephem.duration / n_cycles, 0.01 * ephem.period)
+    t_mid = 0.5 * float(time.min() + time.max())
+    t0_mid = ephem.t0 + round((t_mid - ephem.t0) / ephem.period) * ephem.period
+
+    baseline = float(np.median(flux))
+    sigma = _robust_sigma(flux)
+    half = 0.5 * ephem.duration
+    best = (-np.inf, ephem.period, t0_mid)
+    for p in np.linspace(ephem.period - dp, ephem.period + dp, n_period):
+        for shift in np.linspace(-half, half, n_t0):
+            t0 = t0_mid + shift
+            intr = np.abs(_phase(time, p, t0)) <= half
+            n = int(intr.sum())
+            if n < 3:
+                continue
+            snr = (baseline - float(flux[intr].mean())) / (sigma / math.sqrt(n))
+            if snr > best[0]:
+                best = (snr, float(p), float(t0))
+    return Ephemeris(period=best[1], t0=best[2], duration=ephem.duration, depth=ephem.depth)
+
+
+# ---------------------------------------------------------------------------
+# 3. Individual epoch consistency
+# ---------------------------------------------------------------------------
+def evaluate_epochs(sectors: list[SectorData], ephem: Ephemeris) -> list[EpochResult]:
+    """Evaluate every predicted transit window t0 + n * P that falls inside observed data."""
+    results: list[EpochResult] = []
+    expected_depth = max(ephem.depth, 1e-6)
+    for sd in sectors:
+        if sd.time.size < 10:
+            continue
+        cadence = _median_cadence(sd.time)
+        n_expected = max(round(ephem.duration / cadence), 1)
+        n_first = math.ceil((sd.time.min() - ephem.t0) / ephem.period)
+        n_last = math.floor((sd.time.max() - ephem.t0) / ephem.period)
+        for n in range(n_first, n_last + 1):
+            tc = ephem.t0 + n * ephem.period
+            intr, base = _window_masks(sd.time, tc, ephem.duration)
+            n_in, n_base = int(intr.sum()), int(base.sum())
+            if n_in < MIN_TRANSIT_COVERAGE * n_expected or n_base < max(n_expected, 10):
+                results.append(EpochResult(sd.sector, n, tc, n_in, n_expected, 0.0, 0.0, "no_data"))
+                continue
+            f_in, f_base = sd.flux[intr], sd.flux[base]
+            depth = float(np.mean(f_base) - np.mean(f_in))
+            err = _robust_sigma(f_base) / math.sqrt(n_in)
+            snr = depth / err if err > 0 else 0.0
+            if snr >= DIP_SNR_MIN and depth >= DIP_DEPTH_FRACTION_MIN * expected_depth:
+                status = "dip"
+            elif depth < DIP_DEPTH_FRACTION_MIN * expected_depth and (
+                (expected_depth - depth) / err >= FLAT_SIGNIFICANCE if err > 0 else False
+            ):
+                status = "flat"
+            else:
+                status = "marginal"
+            results.append(EpochResult(sd.sector, n, tc, n_in, n_expected, depth * 1e6, snr, status))
+    return results
+
+
+def summarise_epochs(epochs: list[EpochResult]) -> CheckResult:
+    observed = [e for e in epochs if e.status != "no_data"]
+    n_dip = sum(e.status == "dip" for e in observed)
+    n_flat = sum(e.status == "flat" for e in observed)
+    n_marg = sum(e.status == "marginal" for e in observed)
+    per_sector: dict[int, list[int]] = {}
+    for e in observed:
+        tally = per_sector.setdefault(e.sector, [0, 0])
+        tally[1] += 1
+        tally[0] += e.status == "dip"
+    dropout = sorted(s for s, (d, o) in per_sector.items() if o >= DROPOUT_MIN_OBSERVED and d == 0)
+    frac = n_dip / len(observed) if observed else 0.0
+    metrics = {
+        "n_epochs_observed": len(observed),
+        "n_epochs_dip": n_dip,
+        "n_epochs_flat": n_flat,
+        "n_epochs_marginal": n_marg,
+        "dip_fraction": round(frac, 3),
+        "dropout_sectors": ",".join(map(str, dropout)),
+    }
+    if len(observed) < MIN_DIPS_REQUIRED:
+        return CheckResult("review", f"only {len(observed)} clean transit window(s) observed", metrics)
+    reasons = []
+    if n_dip < MIN_DIPS_REQUIRED:
+        reasons.append(f"only {n_dip} individual dip(s) detected (need >= {MIN_DIPS_REQUIRED})")
+    if frac < MIN_DIP_FRACTION:
+        reasons.append(f"dip fraction {frac:.2f} < {MIN_DIP_FRACTION:.2f} of clean windows")
+    if dropout:
+        reasons.append(f"signal absent in clean sector(s) {dropout}")
+    if reasons:
+        return CheckResult("fail", "; ".join(reasons), metrics)
+    return CheckResult("pass", f"{n_dip}/{len(observed)} clean windows show a dip", metrics)
+
+
+# ---------------------------------------------------------------------------
+# 4. Latest-sector out-of-sample check
+# ---------------------------------------------------------------------------
+def out_of_sample_check(epochs: list[EpochResult], latest_sector: int) -> CheckResult:
+    obs = [e for e in epochs if e.sector == latest_sector and e.status != "no_data"]
+    dips = sum(e.status == "dip" for e in obs)
+    metrics = {"latest_sector": latest_sector, "oos_observed": len(obs), "oos_dips": dips}
+    if not obs:
+        return CheckResult("review", f"no clean predicted transit in sector {latest_sector}", metrics)
+    if dips >= 1 and dips / len(obs) >= OOS_MIN_DIP_FRACTION:
+        return CheckResult("pass", f"sector {latest_sector}: {dips}/{len(obs)} predicted transits confirmed", metrics)
+    return CheckResult("fail", f"sector {latest_sector}: only {dips}/{len(obs)} predicted transits confirmed", metrics)
+
+
+# ---------------------------------------------------------------------------
+# 5. Pixel-level centroid shift
+# ---------------------------------------------------------------------------
+def centroid_check(
+    sectors: list[SectorData],
+    epochs: list[EpochResult],
+    ephem: Ephemeris,
+    limit_arcsec: float = CENTROID_SHIFT_LIMIT_ARCSEC,
+) -> CheckResult:
+    """Median in- minus out-of-transit mom_centr1/2 offset (per dip epoch), in arcsec."""
+    by_sector = {s.sector: s for s in sectors}
+    dx, dy = [], []
+    for e in epochs:
+        if e.status != "dip":
+            continue
+        sd = by_sector.get(e.sector)
+        if sd is None or sd.centr1 is None or sd.centr2 is None:
+            continue
+        intr, base = _window_masks(sd.time, e.t_center, ephem.duration)
+        for arr, store in ((sd.centr1, dx), (sd.centr2, dy)):
+            a_in, a_base = arr[intr], arr[base]
+            a_in, a_base = a_in[np.isfinite(a_in)], a_base[np.isfinite(a_base)]
+            if a_in.size and a_base.size:
+                store.append(float(np.median(a_in) - np.median(a_base)))
+    n = min(len(dx), len(dy))
+    if n == 0:
+        return CheckResult("review", "no centroid columns (non-SPOC data) or no usable dip epochs", {"centroid_shift_arcsec": np.nan, "centroid_n_epochs": 0})
+    dx, dy = np.array(dx[:n]), np.array(dy[:n])
+    shift = float(math.hypot(np.median(dx), np.median(dy)) * TESS_PIXEL_SCALE_ARCSEC)
+    err = float(math.hypot(np.std(dx), np.std(dy)) / math.sqrt(n) * TESS_PIXEL_SCALE_ARCSEC) if n > 1 else float("nan")
+    metrics = {"centroid_shift_arcsec": round(shift, 3), "centroid_shift_err_arcsec": round(err, 3) if np.isfinite(err) else np.nan, "centroid_n_epochs": n}
+    if shift > limit_arcsec:
+        return CheckResult("fail", f"centroid shift {shift:.2f}\" > {limit_arcsec:.1f}\" (likely background eclipsing binary)", metrics)
+    return CheckResult("pass", f"centroid shift {shift:.2f}\" <= {limit_arcsec:.1f}\" over {n} transits", metrics)
+
+
+# ---------------------------------------------------------------------------
+# 6. ExoFOP public CTOI check + TIC contamination
+# ---------------------------------------------------------------------------
+def fetch_exofop_ctoi_table(url: str = EXOFOP_CTOI_URL, timeout: int = EXOFOP_TIMEOUT) -> pd.DataFrame:
+    import certifi
+
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    req = urllib.request.Request(url, headers={"User-Agent": "TESS-Lakehouse/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return pd.read_csv(io.StringIO(raw))
+
+
+def exofop_check(table: pd.DataFrame, tic_id: int, period: float, tol: float = EXOFOP_PERIOD_TOLERANCE) -> CheckResult:
+    """Pass if no public CTOI/TOI on this TIC has the same period (or a 1/2, 2, 3, 1/3 alias)."""
+    cols = {c: c.strip().lower() for c in table.columns}
+    tic_col = next((c for c, low in cols.items() if low in ("tic id", "tic", "tic_id")), None)
+    per_col = next((c for c, low in cols.items() if low.startswith("period")), None)
+    if tic_col is None or per_col is None:
+        return CheckResult("review", "ExoFOP CSV schema not recognised", {})
+    same_tic = table[pd.to_numeric(table[tic_col], errors="coerce") == tic_id]
+    metrics = {"exofop_same_tic_entries": len(same_tic)}
+    for _, r in same_tic.iterrows():
+        p = pd.to_numeric(r[per_col], errors="coerce")
+        if not np.isfinite(p) or p <= 0:
+            continue
+        ratio = p / period
+        if any(abs(ratio / k - 1.0) < tol for k in (1.0, 2.0, 3.0, 0.5, 1.0 / 3.0)):
+            label = r.get("CTOI", r.get("TOI", "?"))
+            return CheckResult("fail", f"period already claimed on ExoFOP (entry {label}, P={p:.5f} d)", metrics)
+    note = f"{len(same_tic)} other public entr(ies) on this TIC, none at this period" if len(same_tic) else "no public CTOI/TOI on this TIC"
+    return CheckResult("pass", note, metrics)
+
+
+def query_contamination(tic_id: int) -> CheckResult:
+    """Sum neighbour flux ratios within ~2 TESS pixels from the TIC (Tmag-based)."""
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    from astroquery.exceptions import RemoteServiceError
+    from astroquery.mast import Catalogs
+
+    try:
+        target = Catalogs.query_criteria(catalog="Tic", ID=int(tic_id))
+        if len(target) == 0:
+            return CheckResult("review", "TIC ID not found in MAST TIC", {})
+        t = target[0]
+        coord = SkyCoord(float(t["ra"]), float(t["dec"]), unit="deg")
+        nbrs = Catalogs.query_region(coord, radius=CONTAMINATION_QUERY_ARCSEC * u.arcsec, catalog="TIC").to_pandas()
+    except (OSError, ValueError, RuntimeError, KeyError, RemoteServiceError) as exc:
+        return CheckResult("review", f"TIC contamination query failed: {exc}", {})
+    return contamination_from_table(nbrs, tic_id, float(t["Tmag"]), catalog_ratio=_safe_float(t["contratio"]) if "contratio" in target.colnames else None)
+
+def duty_cycle_check(
+    ephem: Ephemeris,
+    extras: dict | None = None,
+    max_duty_cycle: float = MAX_TRANSIT_DUTY_CYCLE,
+) -> CheckResult:
+    """Reject unphysically wide transit durations (starspot rotation or contact binaries)."""
+    duty = ephem.duration / ephem.period if ephem.period > 0 else 0.0
+    metrics: dict = {"duty_cycle": round(duty, 4)}
+
+    st_rad = None
+    if extras:
+        for key in ("st_rad", "rad"):
+            val = _safe_float(extras.get(key))
+            if val is not None and val > 0:
+                st_rad = val
+                break
+
+    if st_rad is not None and ephem.period > 0:
+        # Keplerian equatorial transit duration for M_star ~ R_star (solar units):
+        # T_max (days) = (P / pi) * (R_star / a), with a/R_star ~ 4.206 * P_days^(2/3) * R_star^(-2/3)
+        a_over_r = 4.206 * (ephem.period ** (2.0 / 3.0)) * (st_rad ** (-2.0 / 3.0))
+        max_kepler_hr = (ephem.period / math.pi) * (1.0 / a_over_r) * 24.0
+        metrics["max_kepler_duration_hr"] = round(max_kepler_hr, 2)
+        if ephem.duration * 24.0 > 1.5 * max_kepler_hr:
+            return CheckResult(
+                "fail",
+                f"duration {ephem.duration * 24.0:.2f} h exceeds 1.5x Keplerian limit ({max_kepler_hr:.2f} h for R*={st_rad:.2f} R_Sun); likely starspot rotation",
+                metrics,
+            )
+
+    if duty > max_duty_cycle:
+        return CheckResult(
+            "fail",
+            f"transit duty cycle {duty:.1%} > {max_duty_cycle:.0%} ({ephem.duration * 24.0:.2f} h / {ephem.period * 24.0:.2f} h); likely rotational/ellipsoidal modulation",
+            metrics,
+        )
+    return CheckResult("pass", f"duty cycle {duty:.1%} within Keplerian limit", metrics)
+
+
+def _safe_float(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None
+
+
+def contamination_from_table(nbrs: pd.DataFrame, tic_id: int, tmag_target: float, catalog_ratio: float | None = None) -> CheckResult:
+    others = nbrs[pd.to_numeric(nbrs["ID"], errors="coerce") != tic_id].copy()
+    others["Tmag"] = pd.to_numeric(others["Tmag"], errors="coerce")
+    others["dstArcSec"] = pd.to_numeric(others["dstArcSec"], errors="coerce")
+    others = others.dropna(subset=["Tmag", "dstArcSec"])
+    close = others[others["dstArcSec"] <= CONTAMINATION_RADIUS_ARCSEC]
+    ratio = float((10.0 ** (-0.4 * (close["Tmag"] - tmag_target))).sum()) if len(close) else 0.0
+    dmag = float((close["Tmag"] - tmag_target).min()) if len(close) else float("nan")
+    metrics = {
+        "contamination_ratio": round(ratio, 4),
+        "catalog_contratio": catalog_ratio,
+        "n_neighbors_2pix": len(close),
+        "brightest_neighbor_dmag": round(dmag, 2) if np.isfinite(dmag) else np.nan,
+    }
+    if ratio >= CONTAMINATION_REVIEW_RATIO:
+        return CheckResult("review", f"neighbour flux ratio {ratio:.2f} within 2 px (>= {CONTAMINATION_REVIEW_RATIO}); signal could originate on a neighbour", metrics)
+    return CheckResult("pass", f"neighbour flux ratio {ratio:.3f} within 2 px", metrics)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration for a single target
+# ---------------------------------------------------------------------------
+def vet_candidate(
+    tic_id: int,
+    period: float,
+    t0: float,
+    *,
+    sectors: list[SectorData] | None = None,
+    duration_hours: float | None = None,
+    max_sectors: int = DEFAULT_MAX_SECTORS,
+    edge_trim_days: float = DEFAULT_EDGE_TRIM_DAYS,
+    refine: bool = True,
+    skip_exofop: bool = False,
+    skip_contamination: bool = False,
+    exofop_table: pd.DataFrame | None = None,
+    extras: dict | None = None,
+) -> VettingOutcome:
+    """Run all vetting checks. Pass ``sectors`` (and ``exofop_table``) to run fully offline."""
+    raw = sectors if sectors is not None else download_sectors(tic_id, max_sectors)
+    cleaned = [s for s in (clean_sector(sd, edge_trim_days) for sd in raw) if s.time.size >= 50]
+    if not cleaned:
+        raise VettingError("No usable cadences left after edge trimming / scatter masking")
+
+    guess = (duration_hours / 24.0) if duration_hours else 2.5 / 24.0
+    ephem = Ephemeris(period=period, t0=t0, duration=guess, depth=1e-4)
+    detr = [detrend_sector(s, ephem) for s in cleaned]
+    time_all, flux_all = _concat(detr)
+    if duration_hours:
+        depth = box_stats(time_all, flux_all, period, t0, ephem.duration)[0]
+        duration = ephem.duration
+    else:
+        duration, depth = estimate_duration(time_all, flux_all, period, t0, default=guess)
+    ephem = Ephemeris(period=period, t0=t0, duration=duration, depth=max(depth, 1e-6))
+    detr = [detrend_sector(s, ephem) for s in cleaned]
+
+    latest = max(s.sector for s in detr)
+    if refine:
+        train = [s for s in detr if s.sector != latest] or detr
+        ephem = refine_ephemeris(*_concat(train), ephem)
+
+    time_all, flux_all = _concat(detr)
+    stack_depth, stack_snr, _ = box_stats(time_all, flux_all, ephem.period, ephem.t0, ephem.duration)
+    ephem.depth = max(stack_depth, 1e-6)
+
+    epochs = evaluate_epochs(detr, ephem)
+    checks: dict[str, CheckResult] = {
+        "duty_cycle": duty_cycle_check(ephem, extras),
+        "epoch_consistency": summarise_epochs(epochs),
+        "out_of_sample": out_of_sample_check(epochs, latest),
+        "centroid": centroid_check(cleaned, epochs, ephem),
+    }
+
+    if skip_exofop:
+        checks["exofop_ctoi"] = CheckResult("review", "skipped (--skip-exofop)")
+    else:
+        try:
+            table = exofop_table if exofop_table is not None else fetch_exofop_ctoi_table()
+            checks["exofop_ctoi"] = exofop_check(table, tic_id, ephem.period)
+        except (urllib.error.URLError, OSError, TimeoutError, ImportError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+            checks["exofop_ctoi"] = CheckResult("review", f"ExoFOP download failed: {exc}")
+    if skip_contamination:
+        checks["contamination"] = CheckResult("review", "skipped (--skip-contamination)")
+    else:
+        try:
+            checks["contamination"] = query_contamination(tic_id)
+        except ImportError as exc:
+            checks["contamination"] = CheckResult("review", f"astroquery unavailable: {exc}")
+
+    statuses = [c.status for c in checks.values()]
+    verdict = "FAIL" if "fail" in statuses else "REVIEW" if "review" in statuses else "PASS"
+    row = build_result_row(tic_id, period, t0, ephem, detr, latest, stack_snr, checks, verdict, extras or {})
+    return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict)
+
+
+def build_result_row(tic_id, in_period, in_t0, ephem, sectors, latest, stack_snr, checks, verdict, extras) -> dict:
+    row: dict = {
+        "tic_id": int(tic_id),
+        "input_period": in_period,
+        "input_t0_btjd": in_t0,
+        "refined_period": round(ephem.period, 6),
+        "refined_t0_btjd": round(ephem.t0, 6),
+        "refined_t0_bjd": round(ephem.t0 + BTJD_OFFSET, 6),
+        "duration_hr": round(ephem.duration * 24.0, 3),
+        "depth_ppm": round(ephem.depth * 1e6, 1),
+        "stacked_snr": round(stack_snr, 2),
+        "n_sectors": len(sectors),
+        "sectors": ",".join(str(s.sector) for s in sectors),
+        "latest_sector": latest,
+    }
+    for name, chk in checks.items():
+        row[f"{name}_status"] = chk.status
+        row[f"{name}_detail"] = chk.detail
+        row.update(chk.metrics)
+    row["verdict"] = verdict
+    row["vetted_on"] = date.today().isoformat()
+    for k in CONTEXT_COLUMNS:
+        if k in extras:
+            row[f"ctx_{k}"] = extras[k]
+    return row
+
+
+# ---------------------------------------------------------------------------
+# 7. Outputs: plots, CSV, dossier, optional S3 upload
+# ---------------------------------------------------------------------------
+_STATUS_COLOR = {"dip": "tab:green", "flat": "tab:red", "marginal": "tab:orange", "no_data": "0.7"}
+
+
+def plot_sector_overview(tic_id: int, sectors: list[SectorData], epochs: list[EpochResult], ephem: Ephemeris, path: Path) -> Path:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(len(sectors), 1, figsize=(14, 1.9 * len(sectors) + 1), squeeze=False)
+    for ax, sd in zip(axes[:, 0], sectors):
+        ax.plot(sd.time, sd.flux, ".", ms=1, color="0.75", rasterized=True)
+        bt, bf = _bin_series(sd.time, sd.flux, 30.0 / 1440.0)
+        ax.plot(bt, bf, ".", ms=2.5, color="tab:blue")
+        lo, hi = np.nanpercentile(sd.flux, [0.5, 99.5])
+        pad = 0.2 * (hi - lo)
+        ax.set_ylim(lo - pad, hi + pad)
+        for e in (e for e in epochs if e.sector == sd.sector):
+            ax.axvline(e.t_center, color=_STATUS_COLOR[e.status], alpha=0.7, lw=1.2)
+        ax.set_ylabel(f"S{sd.sector}\n{sd.author}", fontsize=8)
+    axes[0, 0].set_title(f"TIC {tic_id}: trimmed sectors, P={ephem.period:.5f} d (green=dip, red=flat, orange=marginal, grey=no data)", fontsize=10)
+    axes[-1, 0].set_xlabel("BTJD")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
+def plot_transit_grid(tic_id: int, sectors: list[SectorData], epochs: list[EpochResult], ephem: Ephemeris, checks: dict[str, CheckResult], path: Path, max_panels: int = 16) -> Path:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    by_sector = {s.sector: s for s in sectors}
+    shown = [e for e in epochs if e.status != "no_data"][:max_panels]
+    ncols = 4
+    nrows = max(math.ceil(len(shown) / ncols), 1) + 1
+    fig = plt.figure(figsize=(14, 2.6 * nrows))
+    grid = fig.add_gridspec(nrows, ncols)
+    half = max(3.0 * ephem.duration, 0.3)
+    for i, e in enumerate(shown):
+        ax = fig.add_subplot(grid[i // ncols, i % ncols])
+        sd = by_sector[e.sector]
+        m = np.abs(sd.time - e.t_center) <= half
+        ax.plot(sd.time[m] - e.t_center, sd.flux[m], ".", ms=2, color="0.6")
+        bt, bf = _bin_series(sd.time[m] - e.t_center, sd.flux[m], 20.0 / 1440.0)
+        ax.plot(bt, bf, "o-", ms=3, lw=1, color=_STATUS_COLOR[e.status])
+        ax.axvspan(-0.5 * ephem.duration, 0.5 * ephem.duration, color="tab:blue", alpha=0.12)
+        ax.axhline(1.0 - ephem.depth, color="k", ls=":", lw=0.8)
+        ax.set_title(f"S{e.sector} n={e.epoch} {e.status} ({e.snr:.1f}σ)", fontsize=8)
+        ax.tick_params(labelsize=7)
+
+    time_all, flux_all = _concat(
+        [_subset(s, np.ones(s.time.size, dtype=bool)) for s in sectors]
+    )
+    ax = fig.add_subplot(grid[nrows - 1, :2])
+    ph = _phase(time_all, ephem.period, ephem.t0)
+    sel = np.abs(ph) <= max(5.0 * ephem.duration, 0.4)
+    order = np.argsort(ph[sel])
+    ax.plot(ph[sel][order] * 24.0, flux_all[sel][order], ".", ms=1.5, color="0.75", rasterized=True)
+    bt, bf = _bin_series(ph[sel][order] * 24.0, flux_all[sel][order], 0.25)
+    ax.plot(bt, bf, "o", ms=3, color="tab:blue")
+    ax.set_xlabel("hours from mid-transit")
+    ax.set_title("Phase-folded (all trimmed sectors)", fontsize=9)
+
+    ax = fig.add_subplot(grid[nrows - 1, 2:])
+    ax.axis("off")
+    lines = [f"{name}: {chk.status.upper()}\n   {chk.detail}" for name, chk in checks.items()]
+    ax.text(0.0, 1.0, "\n".join(lines), va="top", fontsize=7.5, family="monospace", wrap=True)
+    fig.suptitle(f"TIC {tic_id} individual transits", fontsize=11)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
+def upsert_results_csv(path: Path, row: dict) -> None:
+    """Insert/replace this (tic_id, input_period) row so re-runs stay deduplicated."""
+    new = pd.DataFrame([row])
+    if path.exists():
+        old = pd.read_csv(path)
+        same = (old["tic_id"] == row["tic_id"]) & (old["input_period"].round(4) == round(row["input_period"], 4))
+        new = pd.concat([old[~same], new], ignore_index=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new.to_csv(path, index=False)
+
+
+def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
+    r = outcome.row
+    lines = [
+        f"# ExoFOP-TESS CTOI Submission Dossier: TIC {r['tic_id']}",
+        "",
+        f"_Generated by `src/ctoi_vetter.py` on {r['vetted_on']}. Verdict: **{outcome.verdict}**._",
+        "",
+        "## Proposed ephemeris",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| TIC ID | {r['tic_id']} |",
+        f"| Period (days) | {r['refined_period']} |",
+        f"| Epoch (BJD_TDB) | {r['refined_t0_bjd']} (BTJD {r['refined_t0_btjd']} + {BTJD_OFFSET}) |",
+        f"| Duration (hours) | {r['duration_hr']} |",
+        f"| Depth (ppm) | {r['depth_ppm']} |",
+        f"| Stacked SNR | {r['stacked_snr']} |",
+        f"| Sectors used ({r['n_sectors']}) | {r['sectors']} |",
+    ]
+    if "est_pl_rade" in extras:
+        lines.append(f"| Estimated planet radius (R_Earth) | {extras['est_pl_rade']} |")
+    lines += ["", "## Vetting results", "", "| Check | Status | Detail |", "|---|---|---|"]
+    for name, chk in outcome.checks.items():
+        lines.append(f"| {name} | {chk.status.upper()} | {chk.detail} |")
+    ctx = {k: extras[k] for k in CONTEXT_COLUMNS if k in extras}
+    if ctx:
+        lines += ["", "## Discovery-sweep context", ""]
+        lines += [f"- **{k}**: {v}" for k, v in ctx.items()]
+    lines += [
+        "",
+        "## Methodology",
+        "",
+        "- Official SPOC / TESS-SPOC / QLP light curves for all available sectors (up to 15).",
+        f"- {DEFAULT_EDGE_TRIM_DAYS} d trimmed from each orbit edge and high-scatter cadences masked.",
+        "- Transit-masked running-median detrending; each predicted epoch t0 + n*P evaluated individually.",
+        "- Ephemeris refined without the latest sector, which was then used as an out-of-sample check.",
+        f"- Centroid offsets from mom_centr1/2 (x {TESS_PIXEL_SCALE_ARCSEC} arcsec/pixel); limit {CENTROID_SHIFT_LIMIT_ARCSEC} arcsec.",
+        "- Period checked against the public ExoFOP-TESS CTOI table; TIC neighbours checked for dilution.",
+        "",
+        "## Diagnostic plots",
+        "",
+        f"- `plots/TIC{r['tic_id']}_sectors.png`",
+        f"- `plots/TIC{r['tic_id']}_transits.png`",
+        "",
+        "_Human review of the plots and a follow-up photometry / imaging plan are still required before submission._",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def upload_to_s3_gold(local_path: Path, gold_dir: Path) -> None:
+    bucket = os.environ.get("GOLD_BUCKET_NAME")
+    if not bucket:
+        return
+    try:
+        import boto3
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        key = f"{gold_dir.name}/{local_path.relative_to(gold_dir).as_posix()}"
+        boto3.client("s3").upload_file(str(local_path), bucket, key)
+    except (ImportError, BotoCoreError, ClientError) as exc:
+        print(f"  [warn] S3 Gold upload skipped for {local_path.name}: {exc}", flush=True)
+
+
+def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_plots: bool = True) -> list[Path]:
+    tic = outcome.row["tic_id"]
+    written: list[Path] = []
+    results_path = gold_dir / RESULTS_FILENAME
+    upsert_results_csv(results_path, outcome.row)
+    written.append(results_path)
+    if make_plots and outcome.verdict != "FAIL":
+        plots = gold_dir / "plots"
+        detr_view = [detrend_sector(s, outcome.ephemeris) for s in outcome.sectors]
+        written.append(plot_sector_overview(tic, detr_view, outcome.epochs, outcome.ephemeris, plots / f"TIC{tic}_sectors.png"))
+        written.append(plot_transit_grid(tic, detr_view, outcome.epochs, outcome.ephemeris, outcome.checks, plots / f"TIC{tic}_transits.png"))
+    if outcome.verdict == "PASS":
+        dossier = gold_dir / f"ctoi_dossier_TIC{tic}.md"
+        dossier.write_text(build_dossier(outcome, extras), encoding="utf-8")
+        written.append(dossier)
+    for p in written:
+        if p.suffix != ".png":
+            upload_to_s3_gold(p, gold_dir)
+    return written
+
+
+# ---------------------------------------------------------------------------
+# Intake + CLI
+# ---------------------------------------------------------------------------
+def find_latest_discoveries_csv(gold_root: Path = GOLD_DIR) -> Path | None:
+    candidates = sorted(gold_root.glob(f"ingest_date=*/{DISCOVERIES_FILENAME}"))
+    return candidates[-1] if candidates else None
+
+
+def _first_col(columns, names) -> str | None:
+    return next((n for n in names if n in columns), None)
+
+
+def targets_from_discoveries(df: pd.DataFrame, only_candidates: bool = True) -> list[Target]:
+    tic_col = _first_col(df.columns, TIC_COLUMNS)
+    per_col = _first_col(df.columns, PERIOD_COLUMNS)
+    t0_col = _first_col(df.columns, T0_COLUMNS)
+    if not (tic_col and per_col and t0_col):
+        raise VettingError(f"Discovery CSV missing TIC/period/t0 columns (found {list(df.columns)})")
+    if only_candidates and "is_ctoi_candidate" in df.columns:
+        flag = df["is_ctoi_candidate"].astype(str).str.strip().str.lower().isin(("true", "1", "yes"))
+        df = df[flag]
+    targets = []
+    for _, r in df.iterrows():
+        if not (np.isfinite(r[per_col]) and np.isfinite(r[t0_col])):
+            continue
+        extras = {k: r[k] for k in CONTEXT_COLUMNS if k in df.columns and pd.notna(r[k])}
+        targets.append(Target(int(r[tic_col]), float(r[per_col]), float(r[t0_col]), extras))
+    return targets
+
+
+def build_targets(args: argparse.Namespace) -> list[Target]:
+    csv_path = Path(args.input_csv) if args.input_csv else find_latest_discoveries_csv()
+    table = pd.read_csv(csv_path) if csv_path and csv_path.exists() else None
+
+    if not args.tic_id:
+        if table is None:
+            raise VettingError(f"No {DISCOVERIES_FILENAME} found under {GOLD_DIR}; run ctoi_discovery.py or pass --tic-id")
+        print(f"Intake: {csv_path}", flush=True)
+        return targets_from_discoveries(table)
+
+    if len(args.tic_id) > 1 and (args.period or args.t0):
+        raise VettingError("--period/--t0 can only be combined with a single --tic-id")
+    known = {t.tic_id: t for t in targets_from_discoveries(table, only_candidates=False)} if table is not None else {}
+    targets = []
+    for tic in args.tic_id:
+        base = known.get(tic)
+        period = args.period if args.period else (base.period if base else None)
+        t0 = args.t0 if args.t0 else (base.t0 if base else None)
+        if period is None or t0 is None:
+            raise VettingError(f"TIC {tic}: no --period/--t0 given and not found in the discovery CSV")
+        targets.append(Target(tic, float(period), float(t0), base.extras if base else {}))
+    return targets
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Automated deep CTOI candidate vetter")
+    p.add_argument("--tic-id", type=int, nargs="+", help="Vet specific TIC ID(s) instead of the discovery CSV")
+    p.add_argument("--period", type=float, help="Orbital period in days (single --tic-id)")
+    p.add_argument("--t0", type=float, help="Transit epoch in BTJD (single --tic-id)")
+    p.add_argument("--duration-hours", type=float, help="Fix the transit duration instead of estimating it")
+    p.add_argument("--input-csv", help="Path to a ctoi_discoveries.csv (default: latest in data/gold/)")
+    p.add_argument("--limit", type=int, help="Vet at most N candidates")
+    p.add_argument("--max-sectors", type=int, default=DEFAULT_MAX_SECTORS)
+    p.add_argument("--edge-trim-days", type=float, default=DEFAULT_EDGE_TRIM_DAYS)
+    p.add_argument("--no-refine", action="store_true", help="Do not refine the input ephemeris")
+    p.add_argument("--no-plots", action="store_true")
+    p.add_argument("--skip-exofop", action="store_true")
+    p.add_argument("--skip-contamination", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        targets = build_targets(args)
+    except VettingError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.limit:
+        targets = targets[: args.limit]
+    if not targets:
+        print("No is_ctoi_candidate == True targets to vet.")
+        return 0
+
+    gold_dir = GOLD_DIR / f"ingest_date={date.today().isoformat()}"
+    exofop_table = None
+    if not args.skip_exofop:
+        try:
+            exofop_table = fetch_exofop_ctoi_table()
+            print(f"Loaded ExoFOP CTOI table ({len(exofop_table)} rows)", flush=True)
+        except (urllib.error.URLError, OSError, TimeoutError, ImportError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+            print(f"[warn] ExoFOP table unavailable, checks will be REVIEW: {exc}", flush=True)
+            args.skip_exofop = True
+
+    summary: list[tuple[int, str]] = []
+    start = wall_time.time()
+    for i, tgt in enumerate(targets, 1):
+        elapsed = wall_time.time() - start
+        eta = elapsed / (i - 1) * (len(targets) - i + 1) if i > 1 else float("nan")
+        print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta:.0f}s)", flush=True)
+        try:
+            outcome = vet_candidate(
+                tgt.tic_id,
+                tgt.period,
+                tgt.t0,
+                duration_hours=args.duration_hours,
+                max_sectors=args.max_sectors,
+                edge_trim_days=args.edge_trim_days,
+                refine=not args.no_refine,
+                skip_exofop=args.skip_exofop,
+                skip_contamination=args.skip_contamination,
+                exofop_table=exofop_table,
+                extras=tgt.extras,
+            )
+        except (VettingError, OSError, ValueError, RuntimeError) as exc:
+            print(f"  [error] TIC {tgt.tic_id}: {exc}", flush=True)
+            summary.append((tgt.tic_id, "ERROR"))
+            continue
+        for name, chk in outcome.checks.items():
+            print(f"    {name:<18} {chk.status.upper():<6} {chk.detail}", flush=True)
+        write_outputs(outcome, tgt.extras, gold_dir, make_plots=not args.no_plots)  # saved after every star
+        print(f"  -> verdict: {outcome.verdict}", flush=True)
+        summary.append((tgt.tic_id, outcome.verdict))
+
+    print("\nSummary:")
+    for tic, verdict in summary:
+        print(f"  TIC {tic}: {verdict}")
+    print(f"Results: {gold_dir / RESULTS_FILENAME}")
+    
+    from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
+
+    stats = update_ctoi_funnel_ledger()
+    print(
+        f"Global Funnel: {stats['total_scanned']} scanned | {stats['flagged_candidates']} flagged | "
+        f"{stats['total_vetted']} vetted (PASS: {stats['vetted_pass']}, REVIEW: {stats['vetted_review']}, FAIL: {stats['vetted_fail']}) | "
+        f"Pending: {stats['pending_vetting']}"
+)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

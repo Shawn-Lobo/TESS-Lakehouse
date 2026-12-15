@@ -52,6 +52,16 @@ logger = logging.getLogger("tess_lakehouse.ctoi_discovery")
 EARTH_RADII_PER_SOLAR_RADIUS = 109.076
 DEFAULT_TIC_POOL_DIR = Path("data/bronze/tic_pool_cache")
 
+def load_previously_scanned_tics(gold_root: Path = Path("data/gold")) -> set[str]:
+    """Collect all tic_id values already written to any ctoi_discoveries.csv."""
+    scanned: set[str] = set()
+    for csv_path in gold_root.glob("ingest_date=*/ctoi_discoveries.csv"):
+        try:
+            df = pd.read_csv(csv_path, usecols=["tic_id"])
+            scanned.update(df["tic_id"].dropna().astype(str).str.strip())
+        except (OSError, ValueError, KeyError, pd.errors.EmptyDataError):
+            continue
+    return scanned
 
 
 def query_unalerted_nearby_tics(
@@ -59,10 +69,11 @@ def query_unalerted_nearby_tics(
     max_teff: float = 3900.0,
     min_tmag: float = 12.5,
     max_tmag: float = 14.5,
-    limit: int = 25,
+    limit: int | None = 100,
     bronze_bucket: str | None = None,
     silver_bucket: str | None = None,
     refresh_catalog: bool = False,
+    skip_scanned: bool = False,
 ) -> pd.DataFrame:
     """Query fainter FFI M/K dwarfs in TIC (cached in local & S3 Bronze) with NO known TOIs/planets."""
     DEFAULT_TIC_POOL_DIR.mkdir(parents=True, exist_ok=True)
@@ -136,9 +147,18 @@ def query_unalerted_nearby_tics(
                 known_tics.update(existing_df["tic_id"].dropna().astype(str).str.strip())
         except FileNotFoundError:
             continue
+            
+    if skip_scanned:
+        already_scanned = load_previously_scanned_tics()
+        if already_scanned:
+            logger.info("Excluding %d previously scanned TIC stars from pool.", len(already_scanned))
+            known_tics.update(already_scanned)
 
     unalerted = tic_df[~tic_df["tic_id"].isin(known_tics)].copy()
-    unalerted = unalerted.sort_values(by=["Tmag", "d"], ascending=[True, True]).head(limit)
+    unalerted = unalerted.sort_values(by=["Tmag", "d"], ascending=[True, True])
+    if limit is not None and limit > 0:
+        unalerted = unalerted.head(limit)
+
 
     return unalerted.rename(
         columns={"Tmag": "st_tmag", "Teff": "st_teff", "rad": "st_rad", "d": "sy_dist"}
@@ -269,7 +289,7 @@ def check_odd_even_transit_consistency(
 
 
 def run_blind_ctoi_sweep(
-    limit: int = 25,
+    limit: int | None = 100,
     max_sectors: int = 3,
     max_distance_pc: float = 100.0,
     max_teff: float = 3900.0,
@@ -279,6 +299,7 @@ def run_blind_ctoi_sweep(
     silver_bucket: str | None = None,
     gold_bucket: str | None = None,
     refresh_catalog: bool = False,
+    skip_scanned: bool = False,
 ) -> str:
     """Batch-scan unalerted FFI TIC stars for novel Community TOI (CTOI) candidates."""
     snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -291,6 +312,7 @@ def run_blind_ctoi_sweep(
         bronze_bucket=bronze_bucket,
         silver_bucket=silver_bucket,
         refresh_catalog=refresh_catalog,
+        skip_scanned=skip_scanned,
     )
 
     total = len(targets)
@@ -299,20 +321,24 @@ def run_blind_ctoi_sweep(
         logger.warning("No unalerted TIC stars matched the search criteria.")
         return ""
 
-    results: list[dict[str, Any]] = []
-    start_time = time.monotonic()
-    completed_elapsed = 0.0
-    spinner_frames = ("|", "/", "-", "\\")
-
     gold_dir = Path("data/gold") / f"ingest_date={snapshot_date}"
     gold_dir.mkdir(parents=True, exist_ok=True)
     out_path = gold_dir / "ctoi_discoveries.csv"
     plot_dir = gold_dir / "plots"
 
     results: list[dict[str, Any]] = []
+    if skip_scanned and out_path.exists():
+        try:
+            results = pd.read_csv(out_path).to_dict(orient="records")
+            logger.info("Loaded %d existing rows from %s to append new scans.", len(results), out_path)
+        except (OSError, ValueError, pd.errors.EmptyDataError):
+            results = []
+
     start_time = time.monotonic()
     completed_elapsed = 0.0
     spinner_frames = ("|", "/", "-", "\\")
+
+
 
     try:
         for idx, (_, row) in enumerate(targets.iterrows(), start=1):
@@ -438,17 +464,37 @@ def run_blind_ctoi_sweep(
         uri = f"s3://{target_gold_bucket}/{s3_key}"
         logger.info("Uploaded CTOI sweep CSV to %s", uri)
         return uri
+        
+    from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
 
+    stats = update_ctoi_funnel_ledger(gold_bucket=target_gold_bucket)
+    logger.info(
+        "Global CTOI Funnel: %d scanned | %d flagged | %d vetted (PASS=%d, REVIEW=%d, FAIL=%d)",
+        stats["total_scanned"],
+        stats["flagged_candidates"],
+        stats["total_vetted"],
+        stats["vetted_pass"],
+        stats["vetted_review"],
+        stats["vetted_fail"],
+    )
+
+    
     return str(out_path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Blind TESS Community TOI (CTOI) Discovery Sweep")
     parser.add_argument(
+        "--skip-scanned",
+        action="store_true",
+        help="Skip TIC IDs already present in previous ctoi_discoveries.csv files",
+    )
+
+    parser.add_argument(
         "--limit",
         type=int,
-        default=25,
-        help="Number of unalerted nearby TIC stars to scan (default: 25)",
+        default=100,
+        help="Number of unalerted nearby TIC stars to scan (0 = scan all; default: 100)",
     )
     parser.add_argument(
         "--max-sectors",
@@ -502,8 +548,8 @@ def main() -> None:
         max_tmag=args.max_tmag,
         bronze_bucket=args.bronze_bucket,
         refresh_catalog=args.refresh_catalog,
+        skip_scanned=args.skip_scanned,
     )
-
 
 
 if __name__ == "__main__":

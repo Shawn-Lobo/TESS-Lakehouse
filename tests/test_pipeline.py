@@ -526,3 +526,368 @@ def test_run_blind_ctoi_sweep_flags_valid_and_rejects_eb(tmp_path, monkeypatch) 
     assert bool(row_501["is_ctoi_candidate"]) is True
     assert row_501["est_pl_rade"] == 2.45
     assert bool(row_502["is_ctoi_candidate"]) is False
+    
+def test_query_unalerted_nearby_tics_skip_scanned(tmp_path, monkeypatch) -> None:
+    """Verify skip_scanned=True excludes TIC IDs already saved in prior ctoi_discoveries.csv files."""
+    monkeypatch.chdir(tmp_path)
+    cache_dir = tmp_path / "data" / "bronze" / "tic_pool_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / "tic_d100_teff3900_tmag12.5_14.5.parquet"
+
+    pd.DataFrame({
+        "tic_id": ["111", "222", "333"],
+        "Tmag": [12.6, 12.7, 12.8],
+        "Teff": [3500.0, 3600.0, 3700.0],
+        "rad": [0.45, 0.50, 0.40],
+        "d": [45.0, 55.0, 65.0],
+    }).to_parquet(cache_file, index=False)
+
+    prev_gold = tmp_path / "data" / "gold" / "ingest_date=2026-12-10"
+    prev_gold.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"tic_id": ["111", "222"]}).to_csv(prev_gold / "ctoi_discoveries.csv", index=False)
+
+    with patch("src.ctoi_discovery.read_latest_silver_parquet", side_effect=FileNotFoundError):
+        unalerted = query_unalerted_nearby_tics(limit=10, skip_scanned=True)
+
+    assert list(unalerted["tic_id"]) == ["333"]
+
+
+# ---------------------------------------------------------------------------
+# Offline unit tests for src/ctoi_vetter.py
+# ---------------------------------------------------------------------------
+
+from src.ctoi_vetter import (
+    SectorData,
+    build_dossier,
+    contamination_from_table,
+    exofop_check,
+    upsert_results_csv,
+    vet_candidate,
+    write_outputs,
+)
+
+
+def _make_synthetic_sector(
+    sector: int,
+    t_start: float,
+    period: float,
+    t0: float,
+    depth: float = 0.006,
+    duration_hr: float = 2.5,
+    span_days: float = 27.0,
+    cadence_min: float = 10.0,
+    inject_transits: bool = True,
+    centroid_shift_px: float = 0.0,
+    edge_ramp_depth: float = 0.0,
+    seed: int = 42,
+) -> SectorData:
+    """Build a realistic two-orbit TESS sector with optional transits, edge ramps, and centroid shifts."""
+    rng = np.random.default_rng(seed + sector)
+    dt = cadence_min / 1440.0
+    # Split into two ~13-day orbits separated by a 1.2-day downlink gap
+    orbit1 = np.arange(t_start, t_start + 12.9, dt)
+    orbit2 = np.arange(t_start + 14.1, t_start + span_days, dt)
+    time = np.concatenate([orbit1, orbit2])
+
+    flux = 1.0 + rng.normal(0.0, 0.0004, size=time.size)
+    flux_err = np.full(time.size, 0.0004)
+    centr1 = 500.0 + rng.normal(0.0, 0.005, size=time.size)
+    centr2 = 500.0 + rng.normal(0.0, 0.005, size=time.size)
+
+    dur_days = duration_hr / 24.0
+    phase = ((time - t0 + 0.5 * period) % period) - 0.5 * period
+    in_transit = np.abs(phase) <= 0.5 * dur_days
+
+    if inject_transits:
+        flux[in_transit] -= depth
+        if centroid_shift_px != 0.0:
+            centr1[in_transit] += centroid_shift_px
+
+    if edge_ramp_depth > 0.0:
+        # Inject sharp artificial dips in the first 0.5 days of each orbit (momentum-dump artifact)
+        for orb in (orbit1, orbit2):
+            edge_mask = (time >= orb[0]) & (time <= orb[0] + 0.5)
+            flux[edge_mask] -= edge_ramp_depth
+
+    return SectorData(
+        sector=sector,
+        author="SPOC",
+        time=time,
+        flux=flux,
+        flux_err=flux_err,
+        centr1=centr1,
+        centr2=centr2,
+    )
+
+
+def test_ctoi_vetter_clean_candidate_passes(tmp_path):
+    """A genuine multi-sector transit with stable centroids and unclaimed period should PASS and write outputs."""
+    period = 3.25
+    t0 = 2802.10
+    sectors = [
+        _make_synthetic_sector(10, 2800.0, period, t0),
+        _make_synthetic_sector(11, 2830.0, period, t0),
+        _make_synthetic_sector(12, 2860.0, period, t0),
+    ]
+    exofop_df = pd.DataFrame({"TIC ID": [999999,], "CTOI": ["999999.01"], "Period (days)": [5.12]})
+
+
+
+    outcome = vet_candidate(
+        tic_id=320536559,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        exofop_table=exofop_df,
+        skip_contamination=True,
+        extras={"est_pl_rade": 1.35, "Tmag": 13.4},
+    )
+
+    assert outcome.checks["epoch_consistency"].status == "pass"
+    assert outcome.checks["out_of_sample"].status == "pass"
+    assert outcome.checks["centroid"].status == "pass"
+    assert outcome.checks["exofop_ctoi"].status == "pass"
+    assert outcome.verdict == "REVIEW"  # contamination skipped -> review
+
+    # Force all checks to pass and verify dossier + CSV deduplication
+    outcome.checks["contamination"] = outcome.checks["exofop_ctoi"]
+    outcome.verdict = "PASS"
+    written = write_outputs(outcome, {"est_pl_rade": 1.35}, tmp_path, make_plots=False)
+
+    csv_path = tmp_path / "ctoi_vetted_results.csv"
+    dossier_path = tmp_path / "ctoi_dossier_TIC320536559.md"
+    assert csv_path in written and csv_path.exists()
+    assert dossier_path in written and dossier_path.exists()
+
+    dossier_text = build_dossier(outcome, {"est_pl_rade": 1.35})
+    assert "2457000.0" in dossier_text
+    assert "TIC 320536559" in dossier_text
+
+    # Re-upserting the same candidate must not create duplicate rows
+    upsert_results_csv(csv_path, outcome.row)
+    df_out = pd.read_csv(csv_path)
+    assert len(df_out) == 1
+
+
+def test_ctoi_vetter_rejects_clean_sector_dropout():
+    """A signal present in early sectors that vanishes in a clean later sector must FAIL."""
+    period = 4.10
+    t0 = 2803.00
+    sectors = [
+        _make_synthetic_sector(20, 2800.0, period, t0, inject_transits=True),
+        _make_synthetic_sector(21, 2830.0, period, t0, inject_transits=True),
+        _make_synthetic_sector(88, 2860.0, period, t0, inject_transits=False),
+    ]
+
+    outcome = vet_candidate(
+        tic_id=320536559,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+
+    assert outcome.checks["epoch_consistency"].status == "fail"
+    assert "88" in outcome.checks["epoch_consistency"].metrics["dropout_sectors"]
+    assert outcome.checks["out_of_sample"].status == "fail"
+    assert outcome.verdict == "FAIL"
+
+
+def test_ctoi_vetter_trims_orbit_edge_momentum_dumps():
+    """Artificial dips confined to the 1.5-day orbit edges must be trimmed away."""
+    period = 13.70
+    t0 = 2800.20  # Falls right inside the orbit-start momentum-dump window
+    sectors = [
+        _make_synthetic_sector(30, 2800.0, period, t0, inject_transits=False, edge_ramp_depth=0.02),
+        _make_synthetic_sector(31, 2827.4, period, t0, inject_transits=False, edge_ramp_depth=0.02),
+    ]
+
+    outcome = vet_candidate(
+        tic_id=111222333,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        duration_hours=2.5,
+        refine=False,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+
+    assert outcome.checks["epoch_consistency"].metrics["n_epochs_dip"] == 0
+    assert outcome.verdict != "PASS"
+
+
+
+def test_ctoi_vetter_flags_background_eclipsing_binary_centroid_shift():
+    """An in-transit centroid shift > 2.0 arcsec (~0.10 TESS pixels) must FAIL centroid_check."""
+    period = 2.80
+    t0 = 2802.00
+    # 0.25 pixels * 21 arcsec/pixel = 5.25 arcsec shift (> 2.0 arcsec limit)
+    sectors = [
+        _make_synthetic_sector(40, 2800.0, period, t0, centroid_shift_px=0.25),
+        _make_synthetic_sector(41, 2830.0, period, t0, centroid_shift_px=0.25),
+    ]
+
+    outcome = vet_candidate(
+        tic_id=444555666,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+
+    assert outcome.checks["centroid"].status == "fail"
+    assert outcome.checks["centroid"].metrics["centroid_shift_arcsec"] > 2.0
+    assert outcome.verdict == "FAIL"
+
+
+@pytest.mark.parametrize("claimed_period", [3.50, 7.00, 1.75])
+def test_ctoi_vetter_exofop_collision_and_harmonic_aliases(claimed_period):
+    """ExoFOP check must FAIL if the exact period or a 2x/0.5x alias is already claimed."""
+    exofop_df = pd.DataFrame(
+        {
+            "TIC ID": [777888999,],
+            "CTOI": ["777888999.01"],
+            "Period (days)": [claimed_period],
+        }
+    )
+    res = exofop_check(exofop_df, tic_id=777888999, period=3.50)
+    assert res.status == "fail"
+    assert "already claimed" in res.detail
+
+
+def test_ctoi_vetter_contamination_from_table():
+    """Bright neighbors within 42 arcsec (2 TESS pixels) trigger REVIEW; distant ones PASS."""
+    clean_neighbors = pd.DataFrame(
+        {
+            "ID": [100, 101, 102],
+            "Tmag": [13.0, 17.5, 11.0],
+            "dstArcSec": [0.0, 20.0, 55.0],  # 102 is outside 42 arcsec radius
+        }
+    )
+    assert contamination_from_table(clean_neighbors, tic_id=100, tmag_target=13.0).status == "pass"
+
+    crowded_neighbors = pd.DataFrame(
+        {
+            "ID": [100, 101],
+            "Tmag": [13.0, 13.5],  # Flux ratio ~0.63 >= 0.30 threshold
+            "dstArcSec": [0.0, 18.0],
+        }
+    )
+    assert contamination_from_table(crowded_neighbors, tic_id=100, tmag_target=13.0).status == "review"
+
+def test_ctoi_vetter_rejects_unphysical_duty_cycle_starspot():
+    """A 6-hour dip on a 1.3-day period (19.2% duty cycle) must FAIL duty_cycle check."""
+    period = 1.303552
+    t0 = 2801.0
+    sectors = [
+        _make_synthetic_sector(50, 2800.0, period, t0, duration_hr=6.0),
+        _make_synthetic_sector(51, 2830.0, period, t0, duration_hr=6.0),
+    ]
+
+    outcome = vet_candidate(
+        tic_id=192798755,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        skip_exofop=True,
+        skip_contamination=True,
+        extras={"st_rad": 0.20},
+    )
+
+    assert outcome.checks["duty_cycle"].status == "fail"
+    assert outcome.verdict == "FAIL"
+
+def test_write_outputs_skips_plots_on_fail_verdict(tmp_path):
+    """Verify write_outputs skips plot generation for FAIL verdicts and saves plots for REVIEW/PASS."""
+    period = 3.25
+    t0 = 2802.10
+    sectors = [
+        _make_synthetic_sector(10, 2800.0, period, t0),
+        _make_synthetic_sector(11, 2830.0, period, t0),
+    ]
+    outcome = vet_candidate(
+        tic_id=555666777,
+        period=period,
+        t0=t0,
+        sectors=sectors,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+
+    with (
+        patch("src.ctoi_vetter.plot_sector_overview", side_effect=lambda *a: a[-1]) as mock_sec_plot,
+        patch("src.ctoi_vetter.plot_transit_grid", side_effect=lambda *a: a[-1]) as mock_tr_plot,
+    ):
+        outcome.verdict = "FAIL"
+        written_fail = write_outputs(outcome, {}, tmp_path, make_plots=True)
+        assert not any(p.suffix == ".png" for p in written_fail)
+        assert mock_sec_plot.call_count == 0
+        assert mock_tr_plot.call_count == 0
+
+        outcome.verdict = "REVIEW"
+        written_review = write_outputs(outcome, {}, tmp_path, make_plots=True)
+        assert sum(p.suffix == ".png" for p in written_review) == 2
+        assert mock_sec_plot.call_count == 1
+        assert mock_tr_plot.call_count == 1
+
+from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
+
+
+def test_ctoi_funnel_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
+    """Verify global CTOI funnel counts deduplicate across dates and tally PASS/REVIEW/FAIL."""
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+    gold_root = tmp_path / "data" / "gold"
+
+    # Day 1 discovery: 3 stars scanned, 2 flagged as candidates
+    day1 = gold_root / "ingest_date=2026-12-14"
+    day1.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "tic_id": ["1001", "1002", "1003"],
+            "is_ctoi_candidate": [True, True, False],
+        }
+    ).to_csv(day1 / "ctoi_discoveries.csv", index=False)
+
+    # Day 1 vetting: 1001 -> PASS, 1002 -> FAIL
+    pd.DataFrame(
+        {
+            "tic_id": ["1001", "1002"],
+            "verdict": ["PASS", "FAIL"],
+        }
+    ).to_csv(day1 / "ctoi_vetted_results.csv", index=False)
+
+    # Day 2 discovery: 2 new stars scanned (1004 flagged, 1005 rejected) + 1 duplicate (1003)
+    day2 = gold_root / "ingest_date=2026-12-15"
+    day2.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "tic_id": ["1003", "1004", "1005"],
+            "is_ctoi_candidate": [False, True, False],
+        }
+    ).to_csv(day2 / "ctoi_discoveries.csv", index=False)
+
+    # Day 2 vetting: 1001 re-vetted and updated to FAIL (starspot), 1004 -> REVIEW
+    pd.DataFrame(
+        {
+            "tic_id": ["1001", "1004"],
+            "verdict": ["FAIL", "REVIEW"],
+        }
+    ).to_csv(day2 / "ctoi_vetted_results.csv", index=False)
+
+    csv_out = tmp_path / "data" / "ctoi_lifetime_funnel.csv"
+    md_out = tmp_path / "data" / "CTOI_FUNNEL.md"
+    stats = update_ctoi_funnel_ledger(gold_root=gold_root, csv_path=csv_out, md_path=md_out)
+
+    assert stats["total_scanned"] == 5
+    assert stats["flagged_candidates"] == 3
+    assert stats["total_vetted"] == 3
+    assert stats["vetted_pass"] == 0
+    assert stats["vetted_review"] == 1
+    assert stats["vetted_fail"] == 2
+    assert stats["pending_vetting"] == 0
+    assert csv_out.exists()
+    assert md_out.exists()
+    assert "TESS-Lakehouse Global CTOI Discovery & Vetting Funnel" in md_out.read_text(encoding="utf-8")
