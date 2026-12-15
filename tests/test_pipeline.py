@@ -434,15 +434,12 @@ def test_check_odd_even_transit_consistency_and_plot(tmp_path) -> None:
         baseline_days=80.0,
     )
 
-    fake_lc = MagicMock()
-    fake_lc.time.value = t
-    fake_lc.flux.value = y
-
     fake_stitched = MagicMock()
+    fake_stitched.time.value = t
+    fake_stitched.flux.value = y
     fake_stitched.remove_nans.return_value = fake_stitched
     fake_stitched.remove_outliers.return_value = fake_stitched
     fake_stitched.bin.return_value = fake_stitched
-    fake_stitched.flatten.return_value = fake_lc
 
     fake_collection = MagicMock()
     fake_collection.__len__.return_value = 3
@@ -453,6 +450,7 @@ def test_check_odd_even_transit_consistency_and_plot(tmp_path) -> None:
     fake_search.author = np.array(["SPOC", "SPOC", "SPOC"])
     fake_search.__getitem__.return_value = fake_search
     fake_search.download_all.return_value = fake_collection
+
 
     plot_dir = tmp_path / "plots"
     with patch("src.ctoi_discovery.lk.search_lightcurve", return_value=fake_search):
@@ -1133,4 +1131,38 @@ def test_main_summary_filters_fails_and_counts_vetted(monkeypatch, tmp_path, cap
     assert "TIC 100003: PASS" in out
     assert "TIC 100001: FAIL" not in out
 
+
+def test_ctoi_discovery_mask_flares_strips_flares_and_preserves_transits() -> None:
+    from src.ctoi_discovery import mask_flares
+
+    rng = np.random.default_rng(123)
+    cadence = 10.0 / 1440.0  # 10-minute cadence
+    # Two sectors separated by a >1.0-day gap to test orbit/sector gap splitting
+    sec1 = np.arange(1450.0, 1462.0, cadence)
+    sec2 = np.arange(1465.0, 1477.0, cadence)
+    time_days = np.concatenate([sec1, sec2])
+    flux = 1.0 + rng.normal(0.0, 0.0004, size=time_days.size)
+
+    # Inject genuine 3,500 ppm planetary transits in both sectors
+    t1_mask = np.abs(time_days - 1454.0) <= 0.04
+    t2_mask = np.abs(time_days - 1469.0) <= 0.04
+    flux[t1_mask] -= 0.0035
+    flux[t2_mask] -= 0.0035
+
+    # Inject a strong stellar flare + decay tail in Sector 1
+    flare_idx = int(np.argmin(np.abs(time_days - 1458.5)))
+    flux[flare_idx] += 0.030
+    flux[flare_idx + 1] += 0.016
+    flux[flare_idx + 2] += 0.008
+
+    t_clean, f_clean = mask_flares(time_days, flux)
+
+    assert t_clean.size == f_clean.size
+    # Flare peak and decay cadences must be removed
+    for offset in (0, 1, 2):
+        assert not np.any(np.isclose(t_clean, time_days[flare_idx + offset], atol=1e-6, rtol=0))
+
+    # All genuine transit cadences in both sectors must be preserved
+    assert np.sum(np.abs(t_clean - 1454.0) <= 0.04) == np.sum(t1_mask)
+    assert np.sum(np.abs(t_clean - 1469.0) <= 0.04) == np.sum(t2_mask)
 

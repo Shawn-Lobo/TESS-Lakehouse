@@ -165,6 +165,68 @@ def query_unalerted_nearby_tics(
     )
 
 
+def mask_flares(
+    time_days: np.ndarray,
+    flux: np.ndarray,
+    window_days: float = 0.5,
+    sigma_upper: float = 3.5,
+    pad_before: int = 1,
+    pad_after: int = 3,
+    n_iter: int = 3,
+    gap_days: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Iteratively mask positive stellar flare spikes and decay tails from (time, flux) arrays."""
+    t = np.asarray(time_days, dtype=float)
+    f = np.asarray(flux, dtype=float)
+    if t.size < 20:
+        return t, f
+
+    keep = np.ones(t.size, dtype=bool)
+    cadence = float(np.median(np.diff(t)))
+    if not np.isfinite(cadence) or cadence <= 0:
+        return t, f
+
+    win_pts = max(round(window_days / cadence), 5)
+    if win_pts % 2 == 0:
+        win_pts += 1
+
+    breaks = np.where(np.diff(t) > gap_days)[0] + 1
+    for idx in np.split(np.arange(t.size), breaks):
+        if idx.size < 20:
+            continue
+        orbit_keep = np.ones(idx.size, dtype=bool)
+        f_orbit = f[idx]
+
+        for _ in range(n_iter):
+            valid = np.where(orbit_keep)[0]
+            if valid.size < 10:
+                break
+            size = min(win_pts, valid.size if valid.size % 2 == 1 else valid.size - 1)
+            if size < 3:
+                break
+            half = size // 2
+            padded = np.pad(f_orbit[valid], half, mode="edge")
+            windows = np.lib.stride_tricks.sliding_window_view(padded, size)
+            smooth = np.median(windows, axis=-1)
+            baseline = np.interp(np.arange(idx.size), valid, smooth)
+            resid = f_orbit - baseline
+            sigma = 1.4826 * float(np.median(np.abs(resid[orbit_keep] - np.median(resid[orbit_keep]))))
+            if sigma <= 0:
+                break
+
+            spike_pos = np.where(orbit_keep & (resid > sigma_upper * sigma))[0]
+            if spike_pos.size == 0:
+                break
+            for offset in range(-pad_before, pad_after + 1):
+                shifted = spike_pos + offset
+                in_bounds = (shifted >= 0) & (shifted < idx.size)
+                orbit_keep[shifted[in_bounds]] = False
+
+        keep[idx] = orbit_keep
+
+    return t[keep], f[keep]
+
+
 def check_odd_even_transit_consistency(
     tic_id: str,
     period_days: float,
@@ -194,20 +256,30 @@ def check_odd_even_transit_consistency(
         if lc_collection is None or len(lc_collection) == 0:
             return None
 
-        flat_lc = (
+        binned_lc = (
             lc_collection.stitch()
             .remove_nans()
             .remove_outliers(sigma=5.0)
             .bin(time_bin_size=10 * u.minute)
-            .flatten(window_length=401)
         )
-        t = np.asarray(flat_lc.time.value, dtype=float)
-        y = np.asarray(flat_lc.flux.value, dtype=float)
+        t_raw = np.asarray(binned_lc.time.value, dtype=float)
+        y_raw = np.asarray(binned_lc.flux.value, dtype=float)
+        finite_mask = np.isfinite(t_raw) & np.isfinite(y_raw)
+        t_clean, y_clean = mask_flares(t_raw[finite_mask], y_raw[finite_mask])
+
+        if len(t_clean) < 50 or period_days <= 0:
+            return None
+
+        clean_lc = lk.LightCurve(time=t_clean, flux=y_clean).flatten(window_length=401)
+        t = np.asarray(clean_lc.time.value, dtype=float)
+        y = np.asarray(clean_lc.flux.value, dtype=float)
         mask = np.isfinite(t) & np.isfinite(y)
         t, y = t[mask], y[mask]
 
         if len(t) < 50 or period_days <= 0:
             return None
+
+
 
         epoch = float(t0_days) if t0_days is not None else float(t[0])
 
