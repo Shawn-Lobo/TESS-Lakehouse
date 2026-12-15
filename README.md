@@ -76,7 +76,7 @@ flowchart LR
 
 * **Multi-Core Coarse-to-Fine BLS Transit Verification (`src/lightcurve_scanner.py`):** Downloads real TESS photometry from MAST via `lightkurve`, stitches and detrends multi-sector light curves, and runs a hardware-agnostic `ProcessPoolExecutor` (`min(60, os.cpu_count() or 1)`) **two-stage coarse-to-fine Box Least Squares (BLS)** periodogram—delivering a **~34× speedup** on multi-year sector gaps while recovering true orbital periods (such as resolving the ~39.90-day true period of duo-transit candidate **TOI 4353.01 / TIC 176797879** at `SDE = 22.53`).
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
-* **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports `--skip-scanned` batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`.
+* **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`.
 * **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (`SPOC -> TESS-SPOC -> QLP`) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring `mom_centr1/2` centroid shifts (`<= 2.0"`), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs plus ready-to-submit ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`).
 * **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_funnel_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_lifetime_funnel.csv` and `data/CTOI_FUNNEL.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
@@ -149,7 +149,7 @@ python src/lightcurve_scanner.py
 python src/bedrock_analyst.py
 
 # Step 5 (Optional): Run a resumable blind CTOI discovery batch & automated deep vetting
-python src/ctoi_discovery.py --limit 100 --skip-scanned
+python src/ctoi_discovery.py
 python src/ctoi_vetter.py
 python src/ctoi_funnel_tracker.py
 
@@ -158,7 +158,7 @@ python src/ctoi_funnel_tracker.py
 ### 2. Run Lint & Offline Unit Tests
 ```bash
 ruff check --ignore UP src tests
-pytest
+pytest -v
 ```
 
 
