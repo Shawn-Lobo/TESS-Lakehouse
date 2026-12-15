@@ -465,7 +465,7 @@ def run_blind_ctoi_sweep(
         logger.info("Uploaded CTOI sweep CSV to %s", uri)
         return uri
         
-    from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
+    from src.ctoi_tracker import update_ctoi_funnel_ledger
 
     stats = update_ctoi_funnel_ledger(gold_bucket=target_gold_bucket)
     logger.info(

@@ -833,10 +833,10 @@ def test_write_outputs_skips_plots_on_fail_verdict(tmp_path):
         assert mock_sec_plot.call_count == 1
         assert mock_tr_plot.call_count == 1
 
-from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
+from src.ctoi_tracker import update_ctoi_funnel_ledger
 
 
-def test_ctoi_funnel_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
+def test_ctoi_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
     """Verify global CTOI funnel counts deduplicate across dates and tally PASS/REVIEW/FAIL."""
     monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
     gold_root = tmp_path / "data" / "gold"

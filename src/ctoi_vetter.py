@@ -1184,7 +1184,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  TIC {tic}: {verdict}")
     print(f"Results: {gold_dir / RESULTS_FILENAME}")
     
-    from src.ctoi_funnel_tracker import update_ctoi_funnel_ledger
+    from src.ctoi_tracker import update_ctoi_funnel_ledger
 
     stats = update_ctoi_funnel_ledger()
     print(

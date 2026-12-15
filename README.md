@@ -32,7 +32,7 @@ flowchart LR
         BLS["Multi-Core BLS Transit Scanner<br/>(src/lightcurve_scanner.py)"]
         DISC["Blind CTOI Discovery Sweep<br/>(src/ctoi_discovery.py)"]
         VET["Automated Deep CTOI Vetter<br/>(src/ctoi_vetter.py)"]
-        LIFE["Lifetime & Funnel Trackers<br/>(lifetime_tracker / ctoi_funnel_tracker)"]
+        LIFE["Lifetime & Funnel Trackers<br/>(lifetime_tracker / ctoi_tracker)"]
     end
 
     subgraph DataLake["S3 Medallion Data Lake (me-central-1)"]
@@ -78,7 +78,7 @@ flowchart LR
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
 * **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`.
 * **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (`SPOC -> TESS-SPOC -> QLP`) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring `mom_centr1/2` centroid shifts (`<= 2.0"`), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs plus ready-to-submit ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`).
-* **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_funnel_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_lifetime_funnel.csv` and `data/CTOI_FUNNEL.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts.
+* **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_lifetime_funnel.csv` and `data/CTOI_FUNNEL.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
 * **Deduplicated Multi-Planet Lifetime Catalog:** `src/lifetime_tracker.py` maintains `data/tess_lifetime_records.csv` deduplicated by composite `(tic_id, toi)`—preserving multiple planet candidates orbiting the same host star while tracking `first_seen_date` and `last_seen_date`—and renders `data/LIFETIME_DISCOVERIES.md`.
@@ -110,7 +110,7 @@ TESS-Lakehouse/
 │   ├── lightcurve_scanner.py            # Multi-core MAST light-curve & BLS transit scanner
 │   ├── ctoi_discovery.py                # Resumable blind CTOI discovery sweep & odd/even check
 │   ├── ctoi_vetter.py                   # Multi-sector deep CTOI vetter & ExoFOP dossier builder
-│   ├── ctoi_funnel_tracker.py           # Global CTOI discovery & vetting funnel ledger
+│   ├── ctoi_tracker.py           # Global CTOI discovery & vetting funnel ledger
 │   ├── lifetime_tracker.py              # Deduplicated lifetime CSV & Markdown generator
 │   └── bedrock_analyst.py               # Bedrock Converse / Ollama vetting brief (with fallback)
 ├── terraform/
@@ -151,7 +151,7 @@ python src/bedrock_analyst.py
 # Step 5 (Optional): Run a resumable blind CTOI discovery batch & automated deep vetting
 python src/ctoi_discovery.py
 python src/ctoi_vetter.py
-python src/ctoi_funnel_tracker.py
+python src/ctoi_tracker.py
 
 ```
 
@@ -195,8 +195,10 @@ terraform destroy
 
 ## 🗺️ Roadmap (Planned Enhancements)
 
-- **Containerized / Layer-Backed AWS Lambda Deployment:** Provision AWS Lambda functions (`ingest_nasa.lambda_handler`, `transform_parquet.lambda_handler`) and EventBridge rules in Terraform using a Lambda container image or `pandas`/`pyarrow` layer.
-- **Natural-Language-to-Athena-SQL:** Extend `src/bedrock_analyst.py` to translate natural-language astrophysics questions into validated Athena SQL against `tess_lakehouse_db`.
+- **Serverless AWS Lambda & EventBridge:** Package `ingest_nasa` and `transform_parquet` in Terraform with a container image or layer for scheduled Friday runs.
+- **Natural-Language-to-Athena-SQL:** Update `src/bedrock_analyst.py` to convert astrophysics questions into validated `tess_lakehouse_db` SQL queries.
+- **Multi-Survey Discovery Expansion (Roman, PLATO, K2/Kepler):** Extend BLS sweeps to archival K2/Kepler light curves and upcoming Nancy Grace Roman and PLATO survey datasets.
+- **Multi-Mission Vetting Cross-Match (Gaia, ZTF, HST/JWST):** Query Gaia DR3/DR4 astrometry (`RUWE`), ZTF baselines, and archival HST/JWST observations on MAST to rule out close binaries and flag atmospheric targets.
 
 ---
 
