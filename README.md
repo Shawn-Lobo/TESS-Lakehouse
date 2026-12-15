@@ -7,7 +7,9 @@
 ![Terraform](https://shields.io)
 ![Python](https://shields.io)
 
-**TESS-Lakehouse** is an end-to-end **serverless data lakehouse, photometric transit verification, and Generative AI portfolio platform** built on AWS. This pipeline automates the ingestion, physics enrichment, deduplicated lifetime cataloging, multi-core Box Least Squares (BLS) light-curve vetting, SQL ranking, and AI-assisted vetting of exoplanet telemetry from the **NASA Exoplanet Archive** and **MAST TESS (Transiting Exoplanet Survey Satellite)** mission archives.
+
+**TESS-Lakehouse** is an end-to-end **serverless data lakehouse, photometric transit verification, blind exoplanet discovery, deep candidate vetting, and Generative AI portfolio platform** built on AWS. This pipeline automates the ingestion, physics enrichment, deduplicated lifetime cataloging, multi-core Box Least Squares (BLS) light-curve vetting, blind CTOI discovery across **~80,850** nearby cool dwarfs, automated multi-sector false-positive vetting, SQL ranking, and AI-assisted vetting of exoplanet telemetry from the **NASA Exoplanet Archive** and **MAST TESS (Transiting Exoplanet Survey Satellite)** mission archives.
+
 
 Designed around **AWS Well-Architected** principles—**Operational Excellence** (Terraform IaC + GitHub Actions CI/CD & weekly scheduled runs), **Security** (least-privilege IAM roles + private encrypted S3 buckets), and **Cost Optimization / FinOps** (Snappy Parquet, S3 lifecycle tiering, 100 MB Athena scan cutoff, and zero-cost local execution mode).
 
