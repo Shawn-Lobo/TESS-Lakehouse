@@ -1184,9 +1184,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  TIC {tic}: {verdict}")
     print(f"Results: {gold_dir / RESULTS_FILENAME}")
     
-    from src.ctoi_tracker import update_ctoi_funnel_ledger
+    from src.ctoi_tracker import update_ctoi_ledger
 
-    stats = update_ctoi_funnel_ledger()
+    stats = update_ctoi_ledger()
     print(
         f"Global Funnel: {stats['total_scanned']} scanned | {stats['flagged_candidates']} flagged | "
         f"{stats['total_vetted']} vetted (PASS: {stats['vetted_pass']}, REVIEW: {stats['vetted_review']}, FAIL: {stats['vetted_fail']}) | "

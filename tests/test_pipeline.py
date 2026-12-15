@@ -833,7 +833,7 @@ def test_write_outputs_skips_plots_on_fail_verdict(tmp_path):
         assert mock_sec_plot.call_count == 1
         assert mock_tr_plot.call_count == 1
 
-from src.ctoi_tracker import update_ctoi_funnel_ledger
+from src.ctoi_tracker import update_ctoi_ledger
 
 
 def test_ctoi_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
@@ -879,7 +879,7 @@ def test_ctoi_tracker_aggregates_and_deduplicates(tmp_path, monkeypatch):
 
     csv_out = tmp_path / "data" / "ctoi_lifetime_funnel.csv"
     md_out = tmp_path / "data" / "CTOI_FUNNEL.md"
-    stats = update_ctoi_funnel_ledger(gold_root=gold_root, csv_path=csv_out, md_path=md_out)
+    stats = update_ctoi_ledger(gold_root=gold_root, csv_path=csv_out, md_path=md_out)
 
     assert stats["total_scanned"] == 5
     assert stats["flagged_candidates"] == 3

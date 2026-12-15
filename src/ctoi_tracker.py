@@ -60,7 +60,7 @@ def _count_tic_pool_stars(pool_dir: Path = DEFAULT_TIC_POOL_DIR) -> int:
     return len(pool_tics)
 
 
-def compute_ctoi_funnel_stats(
+def compute_ctoi_stats(
     gold_root: Path = DEFAULT_GOLD_ROOT,
     pool_dir: Path = DEFAULT_TIC_POOL_DIR,
 ) -> dict[str, int]:
@@ -101,7 +101,7 @@ def compute_ctoi_funnel_stats(
     }
 
 
-def update_ctoi_funnel_ledger(
+def update_ctoi_ledger(
     gold_root: Path = DEFAULT_GOLD_ROOT,
     csv_path: Path = DEFAULT_FUNNEL_CSV,
     md_path: Path = DEFAULT_FUNNEL_MD,
@@ -109,7 +109,7 @@ def update_ctoi_funnel_ledger(
     pool_dir: Path = DEFAULT_TIC_POOL_DIR,
 ) -> dict[str, int]:
     """Recompute global CTOI funnel counts and write CSV + Markdown summary files."""
-    stats = compute_ctoi_funnel_stats(gold_root, pool_dir=pool_dir)
+    stats = compute_ctoi_stats(gold_root, pool_dir=pool_dir)
     now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     row = {"updated_at_utc": now_utc, **stats}
 
@@ -152,7 +152,7 @@ def update_ctoi_funnel_ledger(
 
 
 if __name__ == "__main__":
-    summary = update_ctoi_funnel_ledger()
+    summary = update_ctoi_ledger()
     print(
         f"Global CTOI Funnel -> Pool: {summary['tic_pool_total']:,} "
         f"({summary['remaining_unscanned']:,} remaining) | "
