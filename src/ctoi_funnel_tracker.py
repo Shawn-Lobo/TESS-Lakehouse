@@ -14,6 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 logger = logging.getLogger("tess_lakehouse.ctoi_funnel")
 
 DEFAULT_GOLD_ROOT = Path("data/gold")
+DEFAULT_TIC_POOL_DIR = Path("data/bronze/tic_pool_cache")
 DEFAULT_FUNNEL_CSV = Path("data/ctoi_lifetime_funnel.csv")
 DEFAULT_FUNNEL_MD = Path("data/CTOI_FUNNEL.md")
 
@@ -46,12 +47,31 @@ def _read_partitioned_csvs(gold_root: Path, filename: str) -> pd.DataFrame:
     return combined.drop_duplicates(subset=["tic_id"], keep="last")
 
 
-def compute_ctoi_funnel_stats(gold_root: Path = DEFAULT_GOLD_ROOT) -> dict[str, int]:
-    """Compute deduplicated lifetime counts across all discovery and vetting partitions."""
+def _count_tic_pool_stars(pool_dir: Path = DEFAULT_TIC_POOL_DIR) -> int:
+    """Count unique TIC stars across cached MAST TIC target pool Parquet files."""
+    pool_tics: set[str] = set()
+    for parquet_path in sorted(pool_dir.glob("*.parquet")):
+        try:
+            df = pd.read_parquet(parquet_path, columns=["tic_id"])
+            cleaned = _normalize_tic(df["tic_id"])
+            pool_tics.update(cleaned[cleaned.notna() & (cleaned != "") & (cleaned != "nan")])
+        except (OSError, ValueError, KeyError) as exc:
+            logger.debug("Skipping unreadable TIC pool %s: %s", parquet_path, exc)
+    return len(pool_tics)
+
+
+def compute_ctoi_funnel_stats(
+    gold_root: Path = DEFAULT_GOLD_ROOT,
+    pool_dir: Path = DEFAULT_TIC_POOL_DIR,
+) -> dict[str, int]:
+    """Compute deduplicated lifetime counts across the TIC pool, discovery, and vetting partitions."""
+    tic_pool_total = _count_tic_pool_stars(pool_dir)
     disc = _read_partitioned_csvs(gold_root, "ctoi_discoveries.csv")
     vet = _read_partitioned_csvs(gold_root, "ctoi_vetted_results.csv")
 
     total_scanned = len(disc)
+    remaining_unscanned = max(0, tic_pool_total - total_scanned)
+
     flagged_tics: set[str] = set()
     if not disc.empty and "is_ctoi_candidate" in disc.columns:
         flag_mask = disc["is_ctoi_candidate"].astype(str).str.strip().str.lower().isin(("true", "1", "yes"))
@@ -69,6 +89,8 @@ def compute_ctoi_funnel_stats(gold_root: Path = DEFAULT_GOLD_ROOT) -> dict[str, 
     pending_vetting = len(flagged_tics - vetted_tics)
 
     return {
+        "tic_pool_total": tic_pool_total,
+        "remaining_unscanned": remaining_unscanned,
         "total_scanned": total_scanned,
         "flagged_candidates": len(flagged_tics),
         "total_vetted": len(vetted_tics),
@@ -84,15 +106,17 @@ def update_ctoi_funnel_ledger(
     csv_path: Path = DEFAULT_FUNNEL_CSV,
     md_path: Path = DEFAULT_FUNNEL_MD,
     gold_bucket: str | None = None,
+    pool_dir: Path = DEFAULT_TIC_POOL_DIR,
 ) -> dict[str, int]:
     """Recompute global CTOI funnel counts and write CSV + Markdown summary files."""
-    stats = compute_ctoi_funnel_stats(gold_root)
+    stats = compute_ctoi_funnel_stats(gold_root, pool_dir=pool_dir)
     now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     row = {"updated_at_utc": now_utc, **stats}
 
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame([row]).to_csv(csv_path, index=False)
 
+    pool_pct = (stats["total_scanned"] / stats["tic_pool_total"] * 100.0) if stats["tic_pool_total"] else 0.0
     flag_rate = (stats["flagged_candidates"] / stats["total_scanned"] * 100.0) if stats["total_scanned"] else 0.0
     pass_rate = (stats["vetted_pass"] / stats["total_vetted"] * 100.0) if stats["total_vetted"] else 0.0
 
@@ -103,7 +127,8 @@ def update_ctoi_funnel_ledger(
         "",
         "| Funnel Stage | Unique TIC Stars | Share |",
         "|---|---:|---:|",
-        f"| **1. Blind Sweep Scanned** (`ctoi_discovery.py`) | {stats['total_scanned']:,} | 100.0% |",
+        f"| **0. Cached MAST TIC Target Pool** (`d <= 100 pc`, M/K dwarfs) | {stats['tic_pool_total']:,} | {stats['remaining_unscanned']:,} remaining |",
+        f"| **1. Blind Sweep Scanned** (`ctoi_discovery.py`) | {stats['total_scanned']:,} | {pool_pct:.2f}% of pool |",
         f"| **2. Flagged CTOI Candidates** (`is_ctoi_candidate == True`) | {stats['flagged_candidates']:,} | {flag_rate:.1f}% of scanned |",
         f"| **3. Deep-Vetted Total** (`ctoi_vetter.py`) | {stats['total_vetted']:,} | — |",
         f"| &nbsp;&nbsp;&nbsp;• **PASS** (ExoFOP Dossier Ready) | {stats['vetted_pass']:,} | {pass_rate:.1f}% of vetted |",
@@ -129,7 +154,9 @@ def update_ctoi_funnel_ledger(
 if __name__ == "__main__":
     summary = update_ctoi_funnel_ledger()
     print(
-        f"Global CTOI Funnel -> Scanned: {summary['total_scanned']} | "
+        f"Global CTOI Funnel -> Pool: {summary['tic_pool_total']:,} "
+        f"({summary['remaining_unscanned']:,} remaining) | "
+        f"Scanned: {summary['total_scanned']} | "
         f"Flagged: {summary['flagged_candidates']} | "
         f"Vetted: {summary['total_vetted']} "
         f"(PASS: {summary['vetted_pass']}, REVIEW: {summary['vetted_review']}, FAIL: {summary['vetted_fail']}) | "
