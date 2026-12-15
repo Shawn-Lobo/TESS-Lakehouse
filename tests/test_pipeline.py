@@ -958,3 +958,21 @@ def test_ctoi_vetter_rejects_odd_even_eb_and_single_epoch_spike():
     assert outcome.checks["odd_even"].status == "fail"
     assert outcome.verdict == "FAIL"
 
+def test_ctoi_vetter_fails_when_zero_clean_transit_windows_observed():
+    """When all predicted transits fall in downlink gaps or trimmed edges (0 observed), verdict must FAIL."""
+    period = 40.0
+    t0 = 2813.5  # Falls directly inside the mid-sector downlink gap (2812.9 to 2814.1)
+    s1 = _make_synthetic_sector(70, 2800.0, period, t0, inject_transits=False)
+
+    outcome = vet_candidate(
+        tic_id=269615737,
+        period=period,
+        t0=t0,
+        sectors=[s1],
+        refine=False,
+        skip_exofop=True,
+        skip_contamination=True,
+    )
+    assert outcome.checks["epoch_consistency"].status == "fail"
+    assert outcome.verdict == "FAIL"
+

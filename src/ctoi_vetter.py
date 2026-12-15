@@ -476,8 +476,11 @@ def summarise_epochs(epochs: list[EpochResult]) -> CheckResult:
         "dip_fraction": round(frac, 3),
         "dropout_sectors": ",".join(map(str, dropout)),
     }
+    if len(observed) == 0:
+        return CheckResult("fail", "0 clean transit windows observed; signal confined to trimmed orbit edges or downlink gaps", metrics)
     if len(observed) < MIN_DIPS_REQUIRED:
         return CheckResult("review", f"only {len(observed)} clean transit window(s) observed", metrics)
+
     reasons = []
     if n_dip < MIN_DIPS_REQUIRED:
         reasons.append(f"only {n_dip} individual dip(s) detected (need >= {MIN_DIPS_REQUIRED})")
