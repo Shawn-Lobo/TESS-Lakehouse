@@ -44,7 +44,7 @@ flowchart LR
     subgraph AnalyticsAI["Catalog, SQL & GenAI"]
         GLUE["AWS Glue<br/>Data Catalog & Friday Crawler"]
         ATH["Amazon Athena<br/>Serverless SQL (100 MB Guardrail)"]
-        BED["Amazon Bedrock / Local Ollama<br/>Vetting Briefs (3-Tier Fallback)"]
+        BED["Amazon Bedrock / Local Ollama<br/>Vetting Briefs & NL-to-Athena-SQL"]
     end
 
     GHA -->|Triggers Weekly| ING
@@ -83,6 +83,7 @@ flowchart LR
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
 * **Deduplicated Multi-Planet Lifetime Catalog:** `src/lifetime_tracker.py` maintains `data/tess_lifetime_records.csv` deduplicated by composite `(tic_id, toi)`—preserving multiple planet candidates orbiting the same host star while tracking `first_seen_date` and `last_seen_date`—and renders `data/LIFETIME_DISCOVERIES.md`.
 * **Regional Alignment (`me-central-1`) & 3-Tier AI Fallback:** All Terraform resources target `me-central-1`. `src/bedrock_analyst.py` automatically loads `.env` via `python-dotenv`, enforces strict astrophysical false-positive guardrails (`pl_trandep <= 10,000 ppm`, `st_rad <= 1.5 R_Sun`, Fulton radius valley regime, and BLS harmonic verification), and supports a 3-tier execution chain—**Amazon Bedrock** (`converse` API in `me-central-1` with `BEDROCK_FALLBACK_REGION` failover), a **local Ollama GPU mode** (`USE_LOCAL_OLLAMA=true` via zero-dependency `urllib.request`), and a **deterministic offline Markdown fallback**.
+* **Natural-Language-to-Athena-SQL (`src/bedrock_analyst.py --ask`):** Translates plain-English astrophysics questions into validated, read-only `tess_lakehouse_db` SQL queries via Amazon Bedrock or local Ollama (`qwen2.5-coder:14b`), enforces strict keyword/schema guardrails and `LIMIT` caps, executes against Amazon Athena (`100 MB` workgroup scan guardrail) or local Silver Parquet tables at `$0` cost, and generates a grounded plain-English summary.
 * **100% Infrastructure as Code (Terraform):** S3 buckets, encryption, public access blocks, lifecycle rules, IAM least-privilege policies, Glue Catalog/Crawler, and Athena Workgroup (100 MB scan cutoff) are declared in `terraform/main.tf`.
 
 ---
@@ -110,7 +111,7 @@ TESS-Lakehouse/
 │   ├── lightcurve_scanner.py            # Multi-core MAST light-curve & BLS transit scanner
 │   ├── ctoi_discovery.py                # Resumable blind CTOI discovery sweep & odd/even check
 │   ├── ctoi_vetter.py                   # Multi-sector deep CTOI vetter & ExoFOP dossier builder
-│   ├── ctoi_tracker.py           # Global CTOI discovery & vetting funnel ledger
+│   ├── ctoi_tracker.py           	 # Global CTOI discovery & vetting funnel ledger
 │   ├── lifetime_tracker.py              # Deduplicated lifetime CSV & Markdown generator
 │   └── bedrock_analyst.py               # Bedrock Converse / Ollama vetting brief (with fallback)
 ├── terraform/
@@ -118,7 +119,7 @@ TESS-Lakehouse/
 ├── tests/
 │   └── test_pipeline.py                 # Offline unit tests
 ├── .env.example                         # Environment configuration template (Ollama, Bedrock, S3)
-├── pyproject.toml                       # Pytest configuration (verbose output & pythonpath)
+├── pyproject.toml                       # Pytest configuration (strict warning filters, verbose output & pythonpath)
 ├── requirements.txt                     # Pinned Python dependencies
 └── README.md
 ```
@@ -146,7 +147,7 @@ python src/transform_parquet.py
 python src/lightcurve_scanner.py
 
 # Step 4: Generate Gold vetting brief (reads .env automatically for Ollama/Bedrock, or falls back offline)
-python src/bedrock_analyst.py
+python src/bedrock_analyst.py --ask "Which unconfirmed rocky habitable zone candidates are within 40 parsecs?"
 
 # Step 5 (Optional): Run a resumable blind CTOI discovery batch & automated deep vetting
 python src/ctoi_discovery.py
@@ -196,7 +197,6 @@ terraform destroy
 ## 🗺️ Roadmap (Planned Enhancements)
 
 - **Serverless AWS Lambda & EventBridge:** Package `ingest_nasa` and `transform_parquet` in Terraform with a container image or layer for scheduled Friday runs.
-- **Natural-Language-to-Athena-SQL:** Update `src/bedrock_analyst.py` to convert astrophysics questions into validated `tess_lakehouse_db` SQL queries.
 - **Multi-Survey Discovery Expansion (Roman, PLATO, K2/Kepler):** Extend BLS sweeps to archival K2/Kepler light curves and upcoming Nancy Grace Roman and PLATO survey datasets.
 - **Multi-Mission Vetting Cross-Match (Gaia, ZTF, HST/JWST):** Query Gaia DR3/DR4 astrometry (`RUWE`), ZTF baselines, and archival HST/JWST observations on MAST to rule out close binaries and flag atmospheric targets.
 

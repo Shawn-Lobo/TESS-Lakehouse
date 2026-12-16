@@ -1167,3 +1167,76 @@ def test_ctoi_discovery_mask_flares_strips_flares_and_preserves_transits() -> No
     assert np.sum(np.abs(t_clean - 1454.0) <= 0.04) == np.sum(t1_mask)
     assert np.sum(np.abs(t_clean - 1469.0) <= 0.04) == np.sum(t2_mask)
 
+from src.bedrock_analyst import (
+    SQLValidationError,
+    ask_lakehouse,
+    validate_athena_sql,
+)
+
+
+def test_validate_athena_sql_enforces_read_only_and_limit():
+    """Verify SQL guardrail allows valid SELECT/WITH, auto-adds LIMIT, and blocks DDL/DML."""
+    sql = validate_athena_sql("```sql\nSELECT toi, tic_id FROM tess_lakehouse_db.tess_candidates;\n```")
+    assert sql.startswith("SELECT toi, tic_id")
+    assert sql.endswith("LIMIT 25")
+
+    with pytest.raises(SQLValidationError):
+        validate_athena_sql("DROP TABLE tess_lakehouse_db.tess_candidates")
+
+    with pytest.raises(SQLValidationError):
+        validate_athena_sql("SELECT * FROM tess_lakehouse_db.tess_candidates; DELETE FROM tess_candidates")
+
+    with pytest.raises(SQLValidationError):
+        validate_athena_sql("SELECT * FROM secret_other_db.users")
+
+
+def test_ask_lakehouse_nl_to_sql_offline_roundtrip(tmp_path, monkeypatch):
+    """Test end-to-end NL-to-SQL generation and execution against local Silver Parquet."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ENABLE_BEDROCK", "false")
+    monkeypatch.setenv("USE_LOCAL_OLLAMA", "false")
+    monkeypatch.setenv("EXECUTE_ATHENA", "false")
+    monkeypatch.delenv("SILVER_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+
+    silver_dir = tmp_path / "data/silver/tess_candidates/ingest_date=2026-12-16"
+    silver_dir.mkdir(parents=True)
+    df = clean_dataset(
+        pd.DataFrame(
+            [
+                {
+                    "toi": "700.01",
+                    "tic_id": "150428135",
+                    "tfopwg_disp": "PC",
+                    "pl_rade": 1.04,
+                    "pl_orbper": 37.4,
+                    "pl_insol": 0.87,
+                    "st_teff": 3480.0,
+                    "st_rad": 0.42,
+                    "sy_dist": 31.1,
+                },
+                {
+                    "toi": "999.01",
+                    "tic_id": "999999999",
+                    "tfopwg_disp": "PC",
+                    "pl_rade": 1.20,
+                    "pl_orbper": 25.0,
+                    "pl_insol": 0.95,
+                    "st_teff": 3600.0,
+                    "st_rad": 0.45,
+                    "sy_dist": 85.0,
+                },
+            ]
+        ),
+        "tess_candidates",
+    )
+    df.to_parquet(silver_dir / "tess_candidates.parquet", index=False)
+
+    sql, result_df, summary = ask_lakehouse(
+        "Which unconfirmed rocky habitable zone candidates are within 40 parsecs?"
+    )
+    assert "tess_lakehouse_db.tess_candidates" in sql
+    assert "sy_dist <= 40.0" in sql
+    assert list(result_df["toi"]) == ["700.01"]
+    assert "**1** matching row" in summary
+
