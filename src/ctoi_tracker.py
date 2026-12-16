@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -58,6 +60,112 @@ def _count_tic_pool_stars(pool_dir: Path = DEFAULT_TIC_POOL_DIR) -> int:
         except (OSError, ValueError, KeyError) as exc:
             logger.debug("Skipping unreadable TIC pool %s: %s", parquet_path, exc)
     return len(pool_tics)
+
+
+def _normalize_single_tic(tic_id: str | int) -> str:
+    return str(tic_id).strip().removeprefix("TIC").strip().removesuffix(".0")
+
+
+def get_review_candidates(gold_root: Path = DEFAULT_GOLD_ROOT) -> pd.DataFrame:
+    """Return deduplicated vetted rows currently marked REVIEW across all Gold partitions."""
+    vet = _read_partitioned_csvs(gold_root, "ctoi_vetted_results.csv")
+    if vet.empty or "verdict" not in vet.columns:
+        return pd.DataFrame()
+    mask = vet["verdict"].astype(str).str.strip().str.upper() == "REVIEW"
+    return vet.loc[mask].copy()
+
+
+def _write_manual_pass_dossier(row: dict[str, object], out_dir: Path, note: str | None = None) -> Path:
+    """Generate an ExoFOP submission dossier when a REVIEW candidate is promoted to PASS."""
+    tic = _normalize_single_tic(row.get("tic_id", ""))
+    dossier_path = out_dir / f"ctoi_dossier_TIC{tic}.md"
+    lines = [
+        f"# ExoFOP-TESS CTOI Candidate Submission Dossier — TIC {tic}",
+        "",
+        f"**Verdict:** `PASS` (Manual Review Promotion on {datetime.now(UTC).strftime('%Y-%m-%d')})",
+    ]
+    if note:
+        lines.append(f"**Reviewer Note:** {note.strip()}")
+    lines.extend([
+        "",
+        "## Ephemeris & Transit Parameters",
+        "| Parameter | Value |",
+        "|---|---|",
+        f"| **TIC ID** | `{tic}` |",
+        f"| **Refined Period (days)** | `{row.get('refined_period', row.get('input_period', 'N/A'))}` |",
+        f"| **Epoch T0 (BTJD)** | `{row.get('refined_t0_btjd', 'N/A')}` |",
+        f"| **Epoch T0 (BJD_TDB)** | `{row.get('refined_t0_bjd', 'N/A')}` |",
+        f"| **Duration (hours)** | `{row.get('duration_hr', 'N/A')}` |",
+        f"| **Depth (ppm)** | `{row.get('depth_ppm', 'N/A')}` |",
+        f"| **Stacked Transit SNR** | `{row.get('stacked_snr', 'N/A')}` |",
+        f"| **Sectors Analyzed** | `{row.get('sectors', 'N/A')}` ({row.get('n_sectors', 'N/A')} sector(s)) |",
+        "",
+        "## Automated Vetting Check Summary",
+    ])
+    for key, val in row.items():
+        if key.endswith(("_status", "_detail")):
+            lines.append(f"- **{key}:** {val}")
+    lines.append("")
+    dossier_path.write_text("\n".join(lines), encoding="utf-8")
+    return dossier_path
+
+
+def reclassify_vetted_candidate(
+    tic_id: str | int,
+    new_verdict: str,
+    note: str | None = None,
+    gold_root: Path = DEFAULT_GOLD_ROOT,
+    csv_path: Path = DEFAULT_FUNNEL_CSV,
+    md_path: Path = DEFAULT_FUNNEL_MD,
+    gold_bucket: str | None = None,
+    pool_dir: Path = DEFAULT_TIC_POOL_DIR,
+) -> Path:
+    """Update a vetted candidate's verdict (PASS or FAIL) in its latest Gold CSV and refresh the funnel."""
+    clean_tic = _normalize_single_tic(tic_id)
+    verdict = new_verdict.strip().upper()
+    if verdict not in {"PASS", "FAIL"}:
+        raise ValueError(f"Verdict must be 'PASS' or 'FAIL', got {new_verdict!r}")
+
+    matching_files = sorted(gold_root.glob("ingest_date=*/ctoi_vetted_results.csv"))
+    target_csv: Path | None = None
+    target_df: pd.DataFrame | None = None
+    match_mask: pd.Series | None = None
+
+    for path in reversed(matching_files):
+        df = pd.read_csv(path)
+        if df.empty or "tic_id" not in df.columns:
+            continue
+        mask = _normalize_tic(df["tic_id"]) == clean_tic
+        if mask.any():
+            target_csv = path
+            target_df = df
+            match_mask = mask
+            break
+
+    if target_csv is None or target_df is None or match_mask is None:
+        raise FileNotFoundError(f"TIC {clean_tic} not found in any ctoi_vetted_results.csv under {gold_root}")
+
+    target_df.loc[match_mask, "verdict"] = verdict
+    if note:
+        if "review_note" not in target_df.columns:
+            target_df["review_note"] = ""
+        target_df.loc[match_mask, "review_note"] = note.strip()
+
+    target_df.to_csv(target_csv, index=False)
+
+    if verdict == "PASS":
+        latest_row = target_df.loc[match_mask].iloc[-1].to_dict()
+        dossier_path = _write_manual_pass_dossier(latest_row, target_csv.parent, note=note)
+        logger.info("Generated ExoFOP submission dossier: %s", dossier_path)
+
+    update_ctoi_ledger(
+        gold_root=gold_root,
+        csv_path=csv_path,
+        md_path=md_path,
+        gold_bucket=gold_bucket,
+        pool_dir=pool_dir,
+    )
+    return target_csv
 
 
 def compute_ctoi_stats(
@@ -151,7 +259,39 @@ def update_ctoi_ledger(
     return stats
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="TESS-Lakehouse CTOI Funnel Ledger & Manual Review CLI")
+    parser.add_argument("--list-review", action="store_true", help="List all vetted candidates marked REVIEW")
+    parser.add_argument("--tic-id", type=str, default=None, help="TIC ID to reclassify (use with --verdict)")
+    parser.add_argument(
+        "--verdict",
+        type=str,
+        choices=["PASS", "FAIL", "pass", "fail"],
+        default=None,
+        help="New verdict for --tic-id (PASS or FAIL)",
+    )
+    parser.add_argument("--note", type=str, default=None, help="Optional reviewer note saved to CSV & dossier")
+    args = parser.parse_args(argv)
+
+    if args.list_review:
+        review_df = get_review_candidates()
+        if review_df.empty:
+            print("No candidates currently marked REVIEW.")
+        else:
+            cols = [
+                c
+                for c in ["tic_id", "_partition_date", "refined_period", "depth_ppm", "stacked_snr", "n_sectors"]
+                if c in review_df.columns
+            ]
+            print(review_df[cols].to_string(index=False))
+        return 0
+
+    if args.tic_id or args.verdict:
+        if not (args.tic_id and args.verdict):
+            parser.error("--tic-id and --verdict must be provided together.")
+        updated_csv = reclassify_vetted_candidate(args.tic_id, args.verdict, note=args.note)
+        print(f"Updated TIC {_normalize_single_tic(args.tic_id)} -> {args.verdict.upper()} in {updated_csv}")
+
     summary = update_ctoi_ledger()
     print(
         f"Global CTOI Funnel -> Pool: {summary['tic_pool_total']:,} "
@@ -162,3 +302,8 @@ if __name__ == "__main__":
         f"(PASS: {summary['vetted_pass']}, REVIEW: {summary['vetted_review']}, FAIL: {summary['vetted_fail']}) | "
         f"Pending: {summary['pending_vetting']}"
     )
+    return 0
+  
+
+if __name__ == "__main__":
+    sys.exit(main())
