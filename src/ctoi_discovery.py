@@ -8,6 +8,7 @@ import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import matplotlib
+from astropy.utils.exceptions import AstropyDeprecationWarning
 
 matplotlib.use("Agg")
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 socket.setdefaulttimeout(30.0)
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
+warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*', category=AstropyDeprecationWarning)
 
 import astropy.units as u
 import boto3
@@ -33,6 +35,7 @@ try:
     from src.lightcurve_scanner import (
         DEFAULT_CACHE_DIR,
         _format_duration,
+        _is_interactive_tty,
         fetch_and_prepare_lightcurve,
         run_bls_on_lightcurve,
         scan_tic_lightcurve,
@@ -42,11 +45,13 @@ except ImportError:
     from lightcurve_scanner import (
         DEFAULT_CACHE_DIR,
         _format_duration,
+        _is_interactive_tty,
         fetch_and_prepare_lightcurve,
         run_bls_on_lightcurve,
         scan_tic_lightcurve,
     )
     from storage import read_latest_silver_parquet
+
 
 _ORIG_SCAN_TIC_LIGHTCURVE = scan_tic_lightcurve
 
@@ -105,6 +110,8 @@ def query_unalerted_nearby_tics(
         stop_q = threading.Event()
 
         def _spin_query() -> None:
+            if not _is_interactive_tty():
+                return
             frames = ("|", "/", "-", "\\")
             i = 0
             while not stop_q.is_set():
@@ -130,9 +137,11 @@ def query_unalerted_nearby_tics(
         finally:
             stop_q.set()
             t_q.join()
-        print(
-            f"\r[OK] MAST TIC query returned {len(tic_table)} stars in {_format_duration(time.monotonic() - start_q)}!{' ' * 20}"
-        )
+        if _is_interactive_tty():
+            print(
+                f"\r[OK] MAST TIC query returned {len(tic_table)} stars in {_format_duration(time.monotonic() - start_q)}!{' ' * 20}"
+            )
+
 
         tic_df = tic_table.to_pandas()
         tic_df["tic_id"] = tic_df["ID"].astype(str).str.strip()
@@ -427,7 +436,8 @@ def run_blind_ctoi_sweep(
 
 
     target_rows = [row for _, row in targets.iterrows()]
-    prefetch_workers = min(6, max(1, total))
+    use_prefetch = scan_tic_lightcurve is _ORIG_SCAN_TIC_LIGHTCURVE
+    prefetch_workers = min(6, max(1, total)) if use_prefetch else 1
 
     def _prefetch_star(tic_val: str) -> dict[str, Any]:
         return fetch_and_prepare_lightcurve(tic_id=tic_val, max_sectors=max_sectors)
@@ -435,16 +445,18 @@ def run_blind_ctoi_sweep(
     try:
         with ThreadPoolExecutor(max_workers=prefetch_workers) as io_pool:
             futures: dict[int, Future[dict[str, Any]]] = {}
-            for pre_idx in range(min(prefetch_workers, total)):
-                t_id = str(target_rows[pre_idx]["tic_id"]).strip()
-                futures[pre_idx] = io_pool.submit(_prefetch_star, t_id)
+            if use_prefetch:
+                for pre_idx in range(min(prefetch_workers, total)):
+                    t_id = str(target_rows[pre_idx]["tic_id"]).strip()
+                    futures[pre_idx] = io_pool.submit(_prefetch_star, t_id)
 
             for idx, row in enumerate(target_rows, start=1):
                 cur_idx = idx - 1
                 next_idx = cur_idx + prefetch_workers
-                if next_idx < total:
+                if use_prefetch and next_idx < total:
                     next_tic = str(target_rows[next_idx]["tic_id"]).strip()
                     futures[next_idx] = io_pool.submit(_prefetch_star, next_tic)
+
 
                 tic_id = str(row["tic_id"]).strip()
                 pct = int(cur_idx / total * 100)
@@ -452,7 +464,7 @@ def run_blind_ctoi_sweep(
                 bar = "#" * filled + "-" * (20 - filled)
                 star_start = time.monotonic()
                 stop_ticker = threading.Event()
-
+                
                 def _tick_progress(
                     b: str = bar,
                     p: int = pct,
@@ -460,11 +472,13 @@ def run_blind_ctoi_sweep(
                     tic_val: str = tic_id,
                     s_start: float = star_start,
                     done_time: float = completed_elapsed,
-                    stop_evt: threading.Event = stop_ticker,
+                    stop_evt: threading.Event = stop_ticker,                    
                 ) -> None:
-                    frame_idx = 0
+                    if not _is_interactive_tty():
+                        return                    
                     while not stop_evt.is_set():
-                        spin = spinner_frames[frame_idx % len(spinner_frames)]
+                        now = time.monotonic()
+                        spin = spinner_frames[int(now * 5) % len(spinner_frames)]
                         now = time.monotonic()
                         elapsed_str = _format_duration(now - start_time)
                         completed = i - 1
@@ -477,13 +491,16 @@ def run_blind_ctoi_sweep(
                         else:
                             eta_str = "calculating..."
 
-                        print(
-                            f"\r{spin} [{b}] {p:3d}% ({i}/{total}) | Elapsed: {elapsed_str} | ETA: {eta_str} | TIC {tic_val}...   ",
-                            end="",
-                            flush=True,
-                        )
-                        frame_idx += 1
+                        try:
+                            print(
+                                f"\r{spin} [{b}] {p:3d}% ({i}/{total}) | Elapsed: {elapsed_str} | ETA: {eta_str} | TIC {tic_val}...   ",
+                                end="",                                
+                                flush=True,
+                            )
+                        except (OSError, ValueError):
+                            pass
                         stop_evt.wait(0.2)
+
 
                 ticker = threading.Thread(target=_tick_progress, daemon=True)
                 ticker.start()
@@ -586,7 +603,8 @@ def run_blind_ctoi_sweep(
                     completed_elapsed = time.monotonic() - start_time
 
         total_elapsed = time.monotonic() - start_time
-        print(f"\r[OK] [{'#' * 20}] 100% ({total}/{total}) | Completed in {_format_duration(total_elapsed)}!{' ' * 45}")
+        if _is_interactive_tty():
+            print(f"\r[OK] [{'#' * 20}] 100% ({total}/{total}) | Completed in {_format_duration(total_elapsed)}!{' ' * 45}")
     except KeyboardInterrupt:
         print(f"\n[INTERRUPTED] Saved {len(results)}/{total} scanned stars to {out_path}")
 
@@ -613,7 +631,11 @@ def run_blind_ctoi_sweep(
         logger.info("Uploaded CTOI sweep CSV to %s", uri)
         return uri
         
-    from src.ctoi_tracker import update_ctoi_ledger
+    try:
+        from src.ctoi_tracker import update_ctoi_ledger
+    except ImportError:
+        from ctoi_tracker import update_ctoi_ledger
+
 
     stats = update_ctoi_ledger(gold_bucket=target_gold_bucket)
     logger.info(

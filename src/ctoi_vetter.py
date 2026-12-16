@@ -33,11 +33,15 @@ import os
 import socket
 import ssl
 import sys
+import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 
+_DOWNLOAD_LOCK = threading.Lock()
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*')
+warnings.filterwarnings("ignore", message=".*The light curve appears to be zero-centered.*")
+warnings.filterwarnings("ignore", message=".*Query returned no results.*")
 
 
 
@@ -288,12 +292,12 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
     for sector in sorted(chosen):
         _, author, row = best[sector]
         try:
-            lc = row.download(download_dir=str(MAST_CACHE_DIR))
+            with _DOWNLOAD_LOCK:
+                lc = row.download(download_dir=str(MAST_CACHE_DIR))
         except (OSError, ValueError, RuntimeError, lk.LightkurveError) as exc:
             print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
             continue
-        if lc is None:
-            continue
+
         sd = _lc_to_sector_data(lc, sector, author)
         if sd.time.size >= 50:
             sectors.append(sd)
@@ -1150,9 +1154,13 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
 # ---------------------------------------------------------------------------
 # Intake + CLI
 # ---------------------------------------------------------------------------
-def find_latest_discoveries_csv(gold_root: Path | None = None) -> Path | None:
+def find_all_discoveries_csvs(gold_root: Path | None = None) -> list[Path]:
     root = gold_root or GOLD_DIR
-    candidates = sorted(root.glob(f"ingest_date=*/{DISCOVERIES_FILENAME}"))
+    return sorted(root.glob(f"ingest_date=*/{DISCOVERIES_FILENAME}"))
+
+
+def find_latest_discoveries_csv(gold_root: Path | None = None) -> Path | None:
+    candidates = find_all_discoveries_csvs(gold_root)
     return candidates[-1] if candidates else None
 
 
@@ -1192,14 +1200,27 @@ def load_previously_vetted_tics(gold_root: Path | None = None) -> set[int]:
 
 
 def build_targets(args: argparse.Namespace) -> list[Target]:
-    csv_path = Path(args.input_csv) if args.input_csv else find_latest_discoveries_csv()
-    table = pd.read_csv(csv_path) if csv_path and csv_path.exists() else None
-
     if not args.tic_id:
-        if table is None:
-            raise VettingError(f"No {DISCOVERIES_FILENAME} found under {GOLD_DIR}; run ctoi_discovery.py or pass --tic-id")
-        print(f"Intake: {csv_path}", flush=True)
-        targets = targets_from_discoveries(table)
+        if args.input_csv:
+            csv_path = Path(args.input_csv)
+            if not csv_path.exists():
+                raise VettingError(f"Discovery CSV not found: {csv_path}")
+            print(f"Intake: {csv_path}", flush=True)
+            targets = targets_from_discoveries(pd.read_csv(csv_path))
+        else:
+            csv_paths = find_all_discoveries_csvs()
+            if not csv_paths:
+                raise VettingError(f"No {DISCOVERIES_FILENAME} found under {GOLD_DIR}; run ctoi_discovery.py or pass --tic-id")
+            print(f"Intake: {len(csv_paths)} discovery partition(s) under {GOLD_DIR}", flush=True)
+            frames = [pd.read_csv(p) for p in csv_paths if p.exists() and p.stat().st_size > 0]
+            if not frames:
+                raise VettingError(f"No non-empty {DISCOVERIES_FILENAME} files found under {GOLD_DIR}")
+            combined = pd.concat(frames, ignore_index=True)
+            tic_col = _first_col(combined.columns, TIC_COLUMNS)
+            if tic_col:
+                combined = combined.drop_duplicates(subset=[tic_col], keep="last")
+            targets = targets_from_discoveries(combined)
+
         if not getattr(args, "revet_all", False):
             already_vetted = load_previously_vetted_tics()
             if already_vetted:
@@ -1211,6 +1232,9 @@ def build_targets(args: argparse.Namespace) -> list[Target]:
         return targets
 
     # Manual --tic-id mode
+    csv_path = Path(args.input_csv) if args.input_csv else find_latest_discoveries_csv()
+    table = pd.read_csv(csv_path) if csv_path and csv_path.exists() else None
+
     if len(args.tic_id) == 1 and args.period is not None and args.t0 is not None:
         extras = {}
         if table is not None:
@@ -1229,6 +1253,7 @@ def build_targets(args: argparse.Namespace) -> list[Target]:
     if missing:
         raise VettingError(f"TIC ID(s) {missing} not found in {csv_path}; pass --period and --t0 explicitly")
     return [all_targets[tid] for tid in args.tic_id]
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Automated deep CTOI candidate vetter")
@@ -1296,8 +1321,9 @@ def main(argv: list[str] | None = None) -> int:
                     futures[next_idx] = io_pool.submit(_prefetch_sectors, targets[next_idx].tic_id)
 
             elapsed = wall_time.time() - start
-            eta = elapsed / (i - 1) * (len(targets) - i + 1) if i > 1 else float("nan")
-            print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta:.0f}s)", flush=True)
+            eta_str = f"{elapsed / (i - 1) * (len(targets) - i + 1):.0f}s" if i > 1 else "calculating..."
+            print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta_str})", flush=True)
+
             try:
                 prefetched = futures.pop(cur_idx).result() if use_prefetch else None
                 outcome = vet_candidate(

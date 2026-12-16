@@ -469,7 +469,8 @@ def test_check_odd_even_transit_consistency_and_plot(tmp_path) -> None:
 
 
 def test_run_blind_ctoi_sweep_flags_valid_and_rejects_eb(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(tmp_path)    
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
 
     targets_df = pd.DataFrame({
         "tic_id": ["501", "502"],

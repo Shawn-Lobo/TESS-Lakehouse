@@ -2,15 +2,16 @@ import argparse
 import logging
 import os
 import socket
-
-socket.setdefaulttimeout(30.0)  # Prevent MAST HTTP requests from hanging forever
-
+import sys
 import threading
 import time
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 
 import astropy.units as u
 import boto3
@@ -18,8 +19,23 @@ import lightkurve as lk
 import numpy as np
 import pandas as pd
 from astropy.timeseries import BoxLeastSquares
+from astropy.utils.data import conf as astropy_data_conf
+from astropy.utils.exceptions import AstropyDeprecationWarning
 from astroquery.exceptions import RemoteServiceError
 from lightkurve.utils import LightkurveError
+
+socket.setdefaulttimeout(30.0)  # Prevent MAST HTTP requests from hanging forever
+
+astropy_data_conf.compute_hash_block_size = 65536
+
+warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
+warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*', category=AstropyDeprecationWarning,)
+
+
+logging.getLogger("lightkurve").setLevel(logging.ERROR)
+logging.getLogger("astroquery").setLevel(logging.ERROR)
+_DOWNLOAD_LOCK = threading.Lock()
+
 
 try:
     from src.storage import read_latest_silver_parquet
@@ -181,7 +197,9 @@ def fetch_and_prepare_lightcurve(
         else:
             selected = search[:max_sectors]
 
-        lc_collection = selected.download_all(download_dir=str(cache_dir))
+        with _DOWNLOAD_LOCK:
+            lc_collection = selected.download_all(download_dir=str(cache_dir))
+
         if lc_collection is None or len(lc_collection) == 0:
             return {"tic_id": clean_tic, "sectors_analyzed": 0, "status": "download_empty"}
 
@@ -355,6 +373,11 @@ def _format_duration(seconds: float) -> str:
     return f"{seconds:4.1f}s"
 
 
+def _is_interactive_tty() -> bool:
+    """Return True only when stdout is an interactive terminal (False under pytest/CI)."""
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
 def scan_silver_habitable_zone(
     limit: int | None = None,
     silver_bucket: str | None = None,
@@ -409,6 +432,8 @@ def scan_silver_habitable_zone(
             done_time: float = completed_elapsed,
             stop_evt: threading.Event = stop_ticker,
         ) -> None:
+            if not _is_interactive_tty():
+                return
             frame_idx = 0
             while not stop_evt.is_set():
                 spin = spinner_frames[frame_idx % len(spinner_frames)]
@@ -449,7 +474,9 @@ def scan_silver_habitable_zone(
         scan_rows.append(metrics)
 
     total_elapsed = time.monotonic() - start_time
-    print(f"\r[OK] [{'#' * 20}] 100% ({total}/{total}) | Completed in {_format_duration(total_elapsed)}!{' ' * 45}")
+    if _is_interactive_tty():
+        print(f"\r[OK] [{'#' * 20}] 100% ({total}/{total}) | Completed in {_format_duration(total_elapsed)}!{' ' * 45}")
+
 
     bls_df = pd.DataFrame(scan_rows)
     enriched_df = hz_df.merge(bls_df, on=["tic_id", "toi"], how="left")
@@ -513,6 +540,8 @@ def main() -> None:
         stop_evt = threading.Event()
 
         def _spin_single() -> None:
+            if not _is_interactive_tty():
+                return
             frames = ("|", "/", "-", "\\")
             idx = 0
             while not stop_evt.is_set():
@@ -534,7 +563,8 @@ def main() -> None:
             t.join()
 
         total_elapsed = _format_duration(time.monotonic() - start_time)
-        print(f"\r[OK] TIC {args.tic_id} scanned in {total_elapsed}!{' ' * 25}")
+        if _is_interactive_tty():
+            print(f"\r[OK] TIC {args.tic_id} scanned in {total_elapsed}!{' ' * 25}")
         print(pd.Series(result).to_string())
     else:
         scan_silver_habitable_zone(limit=args.limit, max_sectors=args.max_sectors)

@@ -2,5 +2,7 @@
 pythonpath = ["."]
 addopts = "-v"
 filterwarnings = [
+    "error",
     "ignore:.*tpfmodel submodule is not available without oktopus installed.*:UserWarning",
+    'ignore:"objectname" was deprecated:astropy.utils.exceptions.AstropyDeprecationWarning',
 ]
