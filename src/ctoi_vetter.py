@@ -1135,7 +1135,10 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
     results_path = gold_dir / RESULTS_FILENAME
     upsert_results_csv(results_path, outcome.row)
     written.append(results_path)
-    if make_plots and outcome.verdict != "FAIL":
+    if outcome.verdict == "FAIL":
+        for stale_plot in gold_dir.parent.glob(f"ingest_date=*/plots/TIC_{tic}_folded.png"):
+            stale_plot.unlink(missing_ok=True)
+    elif make_plots:
         plots = gold_dir / "plots"
         detr_view = outcome.detrended_sectors or [detrend_sector(s, outcome.ephemeris) for s in outcome.sectors]
         written.append(plot_sector_overview(tic, detr_view, outcome.epochs, outcome.ephemeris, plots / f"TIC{tic}_sectors.png"))
@@ -1149,6 +1152,7 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
         if p.suffix != ".png":
             upload_to_s3_gold(p, gold_dir)
     return written
+
 
 
 # ---------------------------------------------------------------------------

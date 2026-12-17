@@ -17,8 +17,8 @@ logger = logging.getLogger("tess_lakehouse.ctoi_funnel")
 
 DEFAULT_GOLD_ROOT = Path("data/gold")
 DEFAULT_TIC_POOL_DIR = Path("data/bronze/tic_pool_cache")
-DEFAULT_FUNNEL_CSV = Path("data/ctoi_lifetime_funnel.csv")
-DEFAULT_FUNNEL_MD = Path("data/CTOI_FUNNEL.md")
+DEFAULT_FUNNEL_CSV = Path("data/ctoi_tracker.csv")
+DEFAULT_FUNNEL_MD = Path("data/CTOI_TRACKER.md")
 
 
 def _normalize_tic(series: pd.Series) -> pd.Series:
