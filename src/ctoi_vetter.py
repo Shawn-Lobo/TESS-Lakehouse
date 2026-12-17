@@ -30,6 +30,7 @@ import argparse
 import io
 import math
 import os
+import random
 import socket
 import ssl
 import sys
@@ -54,6 +55,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from astroquery.exceptions import RemoteServiceError
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -255,8 +257,61 @@ def _lc_to_sector_data(lc, sector: int, author: str) -> SectorData:
     return SectorData(sector, author, time, flux, flux_err, c1, c2)
 
 
+def _tesscut_to_lc(tpf):
+    """Extract a background-subtracted, regression-corrected light curve and centroids from a TESScut TPF."""
+    from lightkurve.correctors import DesignMatrix, RegressionCorrector
+
+    aperture_mask = tpf.create_threshold_mask(threshold=3.0, reference_pixel="center")
+    if not np.any(aperture_mask):
+        aperture_mask = np.zeros(tpf.shape[1:], dtype=bool)
+        cy, cx = tpf.shape[1] // 2, tpf.shape[2] // 2
+        aperture_mask[max(0, cy - 1) : cy + 2, max(0, cx - 1) : cx + 2] = True
+
+    # Identify faint background pixels outside a 1.5-sigma star mask
+    star_mask = tpf.create_threshold_mask(threshold=1.5, reference_pixel=None)
+    bg_mask = ~(aperture_mask | star_mask)
+    if not np.any(bg_mask):
+        bg_mask = ~aperture_mask
+
+    raw_lc = tpf.to_lightcurve(aperture_mask=aperture_mask)
+
+    # 1. Subtract per-cadence median background flux scaled to aperture pixel count
+    if np.any(bg_mask):
+        bg_vals = tpf.flux.value[:, bg_mask]
+        bg_flux_per_pix = np.full(bg_vals.shape[0], np.nan, dtype=float)
+        has_bg = np.any(np.isfinite(bg_vals), axis=1)
+        if np.any(has_bg):
+            bg_flux_per_pix[has_bg] = np.nanmedian(bg_vals[has_bg], axis=1)
+        n_ap_pix = int(np.sum(aperture_mask))
+        bg_sub_lc = raw_lc - (bg_flux_per_pix * n_ap_pix)
+    else:
+        bg_sub_lc = raw_lc
+
+    # 2. Regress out residual scattered-light trends using top background pixel PCA components
+
+    lc = bg_sub_lc
+    if np.sum(bg_mask) >= 5:
+        try:
+            clean_lc = bg_sub_lc.remove_nans()
+            valid_cadences = np.isfinite(bg_sub_lc.flux.value)
+            bg_pixels = tpf.flux.value[valid_cadences][:, bg_mask]
+            if clean_lc.time.size >= 20 and bg_pixels.shape[0] == clean_lc.time.size:
+                n_comp = min(5, bg_pixels.shape[1], clean_lc.time.size - 1)
+                dm = DesignMatrix(bg_pixels, name="bg").pca(n_comp).append_constant()
+                lc = RegressionCorrector(clean_lc).correct(dm)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            lc = bg_sub_lc
+
+    valid_cadences = np.isfinite(raw_lc.flux.value)
+    col, row = tpf.estimate_centroids(aperture_mask=aperture_mask)
+    lc["mom_centr1"] = col[valid_cadences] if len(lc) != len(col) else col
+    lc["mom_centr2"] = row[valid_cadences] if len(lc) != len(row) else row
+    return lc
+
+
+
 def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> list[SectorData]:
-    """Download one light curve per sector (SPOC -> TESS-SPOC -> QLP), newest sectors first."""
+    """Download one light curve per sector (SPOC -> TESS-SPOC -> QLP, fallback to TESScut), newest first."""
     import lightkurve as lk
 
     socket.setdefaulttimeout(MAST_SOCKET_TIMEOUT)
@@ -264,12 +319,17 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
 
     best: dict[int, tuple[tuple[int, float], str, object]] = {}
     for rank, author in enumerate(AUTHOR_PREFERENCE):
-        try:
-            result = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author=author)
-        except (OSError, ValueError, RuntimeError, lk.LightkurveError) as exc:
-            print(f"  [warn] {author} search failed for TIC {tic_id}: {exc}", flush=True)
-            continue
-        if len(result) == 0:
+        result = None
+        for attempt in range(3):
+            try:
+                result = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author=author)
+                break
+            except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
+                if attempt < 2:
+                    wall_time.sleep(2 ** attempt)
+                    continue
+                print(f"  [warn] {author} search failed for TIC {tic_id} after 3 attempts: {exc}", flush=True)
+        if result is None or len(result) == 0:
             continue
         table = result.table
         for i in range(len(result)):
@@ -284,8 +344,29 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
             if sector not in best or key < best[sector][0]:
                 best[sector] = (key, author, result[i])
 
+    # Fallback to raw FFI cutouts via TESScut when no pre-extracted HLSP light curve exists
     if not best:
-        raise VettingError(f"No TESS light curves found on MAST for TIC {tic_id}")
+        cut_result = None
+        for attempt in range(3):
+            try:
+                cut_result = lk.search_tesscut(f"TIC {tic_id}")
+                break
+            except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
+                if attempt < 2:
+                    wall_time.sleep(2 ** attempt)
+                    continue
+                print(f"  [warn] TESScut search failed for TIC {tic_id} after 3 attempts: {exc}", flush=True)
+        if cut_result is not None and len(cut_result) > 0:
+            table = cut_result.table
+            for i in range(len(cut_result)):
+                sector = int(table["sequence_number"][i])
+                if sector > 200:
+                    continue
+                if sector not in best:
+                    best[sector] = ((len(AUTHOR_PREFERENCE), 0.0), "TESScut", cut_result[i])
+
+    if not best:
+        raise VettingError(f"No TESS light curves or TESScut FFIs found on MAST for TIC {tic_id}")
 
     chosen = sorted(best, reverse=True)[:max_sectors]
     sectors: list[SectorData] = []
@@ -293,8 +374,12 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
         _, author, row = best[sector]
         try:
             with _DOWNLOAD_LOCK:
-                lc = row.download(download_dir=str(MAST_CACHE_DIR))
-        except (OSError, ValueError, RuntimeError, lk.LightkurveError) as exc:
+                if author == "TESScut":
+                    tpf = row.download(cutout_size=11, download_dir=str(MAST_CACHE_DIR))
+                    lc = _tesscut_to_lc(tpf)
+                else:
+                    lc = row.download(download_dir=str(MAST_CACHE_DIR))
+        except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
             print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
             continue
 
@@ -304,6 +389,7 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
     if not sectors:
         raise VettingError(f"All sector downloads failed for TIC {tic_id}")
     return sectors
+
 
 
 # ---------------------------------------------------------------------------
@@ -1097,7 +1183,7 @@ def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
         "",
         "## Methodology",
         "",
-        "- Official SPOC / TESS-SPOC / QLP light curves for all available sectors (up to 15).",
+        "- Official SPOC / TESS-SPOC / QLP light curves (with background-corrected TESScut FFI fallback) for up to 15 sectors.",
         f"- {DEFAULT_EDGE_TRIM_DAYS} d trimmed from each orbit edge and high-scatter cadences masked.",
         "- Transit-masked running-median detrending; each predicted epoch t0 + n*P evaluated individually.",
         "- Ephemeris refined without the latest sector, which was then used as an out-of-sample check.",
@@ -1308,14 +1394,17 @@ def main(argv: list[str] | None = None) -> int:
     use_prefetch = vet_candidate is _ORIG_VET_CANDIDATE and len(targets) > 1
     prefetch_workers = min(4, len(targets))
 
-    def _prefetch_sectors(tic_val: int) -> list[SectorData]:
+    def _prefetch_sectors(tic_val: int, stagger_sec: float = 0.0) -> list[SectorData]:
+        wall_time.sleep(stagger_sec + random.uniform(0.25, 0.75))
         return download_sectors(tic_val, max_sectors=args.max_sectors)
 
     with ThreadPoolExecutor(max_workers=max(1, prefetch_workers)) as io_pool:
         futures: dict[int, Future[list[SectorData]]] = {}
         if use_prefetch:
             for pre_idx in range(prefetch_workers):
-                futures[pre_idx] = io_pool.submit(_prefetch_sectors, targets[pre_idx].tic_id)
+                futures[pre_idx] = io_pool.submit(
+                    _prefetch_sectors, targets[pre_idx].tic_id, pre_idx * 0.35
+                )
 
         for i, tgt in enumerate(targets, 1):
             cur_idx = i - 1
@@ -1323,6 +1412,7 @@ def main(argv: list[str] | None = None) -> int:
                 next_idx = cur_idx + prefetch_workers
                 if next_idx < len(targets):
                     futures[next_idx] = io_pool.submit(_prefetch_sectors, targets[next_idx].tic_id)
+
 
             elapsed = wall_time.time() - start
             eta_str = f"{elapsed / (i - 1) * (len(targets) - i + 1):.0f}s" if i > 1 else "calculating..."
@@ -1344,7 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
                     exofop_table=exofop_table,
                     extras=tgt.extras,
                 )
-            except (VettingError, OSError, ValueError, RuntimeError) as exc:
+            except (VettingError, OSError, ValueError, RuntimeError, RemoteServiceError) as exc:
                 print(f"  [error] TIC {tgt.tic_id}: {exc}", flush=True)
                 summary.append((tgt.tic_id, "ERROR"))
                 continue

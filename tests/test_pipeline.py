@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -7,6 +8,7 @@ from botocore.exceptions import ClientError
 
 from src.bedrock_analyst import generate_local_fallback_report, invoke_bedrock_analyst
 from src.ingest_nasa import fetch_tap_table, run_ingestion
+from src.lambda_handler import lambda_handler
 from src.lifetime_tracker import (
     merge_lifetime_records,
     render_lifetime_markdown,
@@ -1240,3 +1242,179 @@ def test_ask_lakehouse_nl_to_sql_offline_roundtrip(tmp_path, monkeypatch):
     assert list(result_df["toi"]) == ["700.01"]
     assert "**1** matching row" in summary
 
+
+
+def test_lambda_handler_runs_ingestion_and_transformation(monkeypatch):
+    """Verify lambda_handler orchestrates ingestion -> transformation and returns 200 JSON."""
+    monkeypatch.setenv("BRONZE_BUCKET_NAME", "tess-bronze-test")
+    monkeypatch.setenv("SILVER_BUCKET_NAME", "tess-silver-test")
+
+    call_order: list[str] = []
+
+    def fake_ingest(bronze_bucket: str | None = None) -> dict[str, str]:
+        call_order.append(f"ingest:{bronze_bucket}")
+        return {"confirmed_planets": "s3://tess-bronze-test/confirmed_planets/test.csv"}
+
+    def fake_transform(
+        bronze_bucket: str | None = None,
+        silver_bucket: str | None = None,
+    ) -> dict[str, str]:
+        call_order.append(f"transform:{bronze_bucket}->{silver_bucket}")
+        return {"confirmed_planets": "s3://tess-silver-test/confirmed_planets/test.parquet"}
+
+    monkeypatch.setattr("src.lambda_handler.run_ingestion", fake_ingest)
+    monkeypatch.setattr("src.lambda_handler.run_transformation", fake_transform)
+
+    response = lambda_handler({"source": "aws.events"}, None)
+    assert response["statusCode"] == 200
+    assert call_order == [
+        "ingest:tess-bronze-test",
+        "transform:tess-bronze-test->tess-silver-test",
+    ]
+
+    body = json.loads(response["body"])
+    assert body["status"] == "success"
+    assert body["bronze_bucket"] == "tess-bronze-test"
+    assert body["silver_bucket"] == "tess-silver-test"
+    assert "confirmed_planets" in body["ingested_files"]
+    assert "confirmed_planets" in body["transformed_files"]
+
+
+def test_lambda_handler_requires_s3_bucket_env_vars(monkeypatch):
+    """Verify lambda_handler fails fast when S3 bucket environment variables are unset."""
+    monkeypatch.delenv("BRONZE_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("SILVER_BUCKET_NAME", raising=False)
+
+    with pytest.raises(ValueError, match="BRONZE_BUCKET_NAME"):
+        lambda_handler({}, None)
+
+def test_tesscut_to_lc_subtracts_background_detrends_and_attaches_centroids():
+    """Verify _tesscut_to_lc removes scattered-light ramps, preserves transit dips, and aligns centroids."""
+    import lightkurve as lk
+    import numpy as np
+
+    from src.ctoi_vetter import _lc_to_sector_data, _tesscut_to_lc
+
+    rng = np.random.default_rng(42)
+    n_cadences = 120
+    ny, nx = 11, 11
+    time = np.linspace(3000.0, 3010.0, n_cadences)
+
+    # Synthetic scattered-light ramp across all pixels + Gaussian noise
+    ramp = 150.0 * np.sin(np.linspace(0, 1.5 * np.pi, n_cadences)) + 300.0
+    cube = rng.normal(loc=0.0, scale=1.5, size=(n_cadences, ny, nx)) + ramp[:, None, None]
+
+    # Add central target star (3x3 core around pixel (5, 5)) with a 1% transit dip
+    star_flux = np.full(n_cadences, 2000.0)
+    in_transit = (np.abs(time - 3003.0) < 0.15) | (np.abs(time - 3007.0) < 0.15)
+    star_flux[in_transit] *= 0.99
+    cube[:, 4:7, 4:7] += star_flux[:, None, None]
+
+    # Inject one NaN cadence to verify centroid array length alignment after remove_nans()
+    cube[10, :, :] = np.nan
+
+    class _FakeFlux:
+        def __init__(self, arr: np.ndarray):
+            self.value = arr
+
+    class _FakeTPF:
+        def __init__(self, t: np.ndarray, data: np.ndarray):
+            self.time = t
+            self.flux = _FakeFlux(data)
+            self.shape = data.shape
+
+        def create_threshold_mask(self, threshold: float = 3.0, reference_pixel=None) -> np.ndarray:
+            mask = np.zeros((ny, nx), dtype=bool)
+            if reference_pixel == "center" or threshold >= 2.0:
+                mask[4:7, 4:7] = True
+            else:
+                mask[3:8, 3:8] = True
+            return mask
+
+        def to_lightcurve(self, aperture_mask: np.ndarray) -> lk.LightCurve:
+            ap_sum = np.sum(self.flux.value[:, aperture_mask], axis=1)
+            return lk.LightCurve(time=self.time, flux=ap_sum, flux_err=np.full(n_cadences, 5.0))
+
+        def estimate_centroids(self, aperture_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            col = np.full(n_cadences, 5.02) + rng.normal(0.0, 0.002, size=n_cadences)
+            row = np.full(n_cadences, 4.98) + rng.normal(0.0, 0.002, size=n_cadences)
+            return col, row
+
+    fake_tpf = _FakeTPF(time, cube)
+    lc = _tesscut_to_lc(fake_tpf)
+
+    # NaN cadence should be dropped and centroids must match remaining 119 cadences
+    assert len(lc) == n_cadences - 1
+    assert "mom_centr1" in lc.columns
+    assert "mom_centr2" in lc.columns
+    assert len(lc["mom_centr1"]) == len(lc)
+    assert len(lc["mom_centr2"]) == len(lc)
+
+    # Convert to SectorData and confirm scattered-light ramp is flattened while transit dips remain
+    sd = _lc_to_sector_data(lc, sector=75, author="TESScut")
+    assert sd.author == "TESScut"
+    assert sd.centr1 is not None and sd.centr2 is not None
+    assert np.isclose(np.median(sd.centr1), 5.02, atol=0.02)
+    assert np.isclose(np.median(sd.centr2), 4.98, atol=0.02)
+
+    valid_transit = in_transit[np.arange(n_cadences) != 10]
+    oot_flux = sd.flux[~valid_transit]
+    intr_flux = sd.flux[valid_transit]
+    assert np.std(oot_flux) < 0.003  # Ramp removed cleanly
+    assert (np.median(oot_flux) - np.median(intr_flux)) > 0.006  # ~1% transit preserved
+
+def test_download_sectors_falls_back_to_tesscut_when_hlsp_empty(monkeypatch, tmp_path):
+    """Verify download_sectors queries lk.search_tesscut when SPOC/TESS-SPOC/QLP return no rows."""
+    import lightkurve as lk
+    import numpy as np
+    from astropy.table import Table
+
+    import src.ctoi_vetter as vetter
+
+    monkeypatch.setattr(vetter, "MAST_CACHE_DIR", tmp_path / "mast_cache")
+
+    searched_authors: list[str] = []
+
+    def _empty_search_lightcurve(target, mission="TESS", author=None):
+        searched_authors.append(author)
+        return lk.SearchResult(Table(names=["sequence_number", "exptime"], dtype=[int, float]))
+
+    class _FakeCutoutRow:
+        def download(self, cutout_size=11, download_dir=None):
+            assert cutout_size == 11
+            n_pts = 80
+            t = np.linspace(3100.0, 3110.0, n_pts)
+            lc = lk.LightCurve(time=t, flux=np.ones(n_pts), flux_err=np.full(n_pts, 1e-4))
+            lc["mom_centr1"] = np.full(n_pts, 5.0)
+            lc["mom_centr2"] = np.full(n_pts, 5.0)
+            return lc
+
+    class _FakeCutoutSearchResult:
+        def __init__(self):
+            self.table = Table({"sequence_number": [72]})
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, idx):
+            return _FakeCutoutRow()
+
+    tesscut_called = []
+
+    def _fake_search_tesscut(target):
+        tesscut_called.append(target)
+        return _FakeCutoutSearchResult()
+
+    monkeypatch.setattr(lk, "search_lightcurve", _empty_search_lightcurve)
+    monkeypatch.setattr(lk, "search_tesscut", _fake_search_tesscut)
+    monkeypatch.setattr(vetter, "_tesscut_to_lc", lambda tpf: tpf)
+
+    sectors = vetter.download_sectors(tic_id=436854143, max_sectors=5)
+
+    assert searched_authors == ["SPOC", "TESS-SPOC", "QLP"]
+    assert tesscut_called == ["TIC 436854143"]
+    assert len(sectors) == 1
+    assert sectors[0].sector == 72
+    assert sectors[0].author == "TESScut"
+    assert sectors[0].time.size == 80
+    assert sectors[0].centr1 is not None and sectors[0].centr2 is not None

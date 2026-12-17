@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -439,7 +440,8 @@ def run_blind_ctoi_sweep(
     use_prefetch = scan_tic_lightcurve is _ORIG_SCAN_TIC_LIGHTCURVE
     prefetch_workers = min(6, max(1, total)) if use_prefetch else 1
 
-    def _prefetch_star(tic_val: str) -> dict[str, Any]:
+    def _prefetch_star(tic_val: str, stagger_sec: float = 0.0) -> dict[str, Any]:
+        time.sleep(stagger_sec + random.uniform(0.15, 0.45))
         return fetch_and_prepare_lightcurve(tic_id=tic_val, max_sectors=max_sectors)
 
     try:
@@ -448,7 +450,7 @@ def run_blind_ctoi_sweep(
             if use_prefetch:
                 for pre_idx in range(min(prefetch_workers, total)):
                     t_id = str(target_rows[pre_idx]["tic_id"]).strip()
-                    futures[pre_idx] = io_pool.submit(_prefetch_star, t_id)
+                    futures[pre_idx] = io_pool.submit(_prefetch_star, t_id, pre_idx * 0.25)
 
             for idx, row in enumerate(target_rows, start=1):
                 cur_idx = idx - 1
@@ -456,6 +458,7 @@ def run_blind_ctoi_sweep(
                 if use_prefetch and next_idx < total:
                     next_tic = str(target_rows[next_idx]["tic_id"]).strip()
                     futures[next_idx] = io_pool.submit(_prefetch_star, next_tic)
+
 
 
                 tic_id = str(row["tic_id"]).strip()
@@ -516,7 +519,12 @@ def run_blind_ctoi_sweep(
                         flat_t = metrics.pop("_flat_time", None)
                         flat_y = metrics.pop("_flat_flux", None)
                     else:
-                        fetched = futures.pop(cur_idx).result()
+                        try:
+                            fetched = futures.pop(cur_idx).result()
+                        except (OSError, ValueError, RuntimeError, TimeoutError, RemoteServiceError, LightkurveError) as exc:
+                            logger.warning("Prefetch failed for TIC %s: %s", tic_id, exc)
+                            fetched = {"status": "error", "sectors_analyzed": 0}                      
+
                         if fetched.get("status") != "ok":
                             metrics = {
                                 "tic_id": tic_id,

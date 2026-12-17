@@ -244,3 +244,6 @@ data/bronze/mast_cache/
 
 # Ignore daily CTOI phase-folded PNG plots (keep Gold CSVs & Markdown briefs tracked)
 data/gold/*/plots/
+
+# Local pipeline run logs
+logs/
