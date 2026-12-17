@@ -88,12 +88,14 @@ flowchart LR
 
 ---
 
-## 🔭 Discovery Case Study: Multi-Planet Companion Candidate `TIC 354032501.02`
+## 🔭 Discovery Case Study: Circumprimary Hot Neptune Candidate `TIC 354032501.02`
 
-During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`), **TESS-Lakehouse** automatically flagged, vetted, and passed an unalerted short-period planet candidate orbiting the nearby M dwarf **TIC 354032501** (`Tmag = 12.53`, `Teff = 3627 K`, `R* = 0.54 R_Sun`, `d = 97.1 pc`):
+During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`), **TESS-Lakehouse** automatically flagged, vetted, and passed an unalerted short-period planet candidate orbiting the nearby M-dwarf **TIC 354032501** (`Tmag = 12.53`, `Teff = 3627 K`, `R* = 0.54 R_Sun`, `d = 97.1 pc` / `316.6 ly`):
 
-* **Independent Multi-Planet Companion Discovery:** ExoFOP-TESS previously listed only a single-transit outer event (`TIC 354032501.01`, `Epoch = 2460340.5425 BJD`, `Period = N/A`) logged by TFOPWG. Our pipeline independently detected and verified a repeating **1.627028-day** inner companion (**`TIC 354032501.02`**, `~4.22 R_Earth` Neptune-size regime) with an epoch (`2460352.4159 BJD`) separated by ~11.6 hours from the outer single-transit event.
-* **Submission-Ready Artifacts:** Automatically generated an ExoFOP-TESS Markdown submission dossier (`data/gold/ingest_date=2026-12-17/ctoi_dossier_TIC354032501.md`), a bulk-upload CSV (`data/gold/ingest_date=2026-12-17/TIC354032501_02_ctoi.csv`), and diagnostic plots.
+* **Independent Multi-Planet Companion Discovery (`TIC 354032501.02`):** ExoFOP-TESS previously logged a single-transit outer event (`TIC 354032501.01`, `Epoch = 2460340.5425 BJD`, `Period = N/A`). Our pipeline independently detected and verified a repeating **1.627028-day** inner companion (**`TIC 354032501.02`**, `Rp ≈ 4.22 R_Earth` raw / `~4.54 R_Earth` deblended, `Depth = 5908.6 ± 256.0 ppm`, `Dur = 2.0 ± 0.087 hr`, `T0 = 2460352.415907 BJD_TDB`, `Teq ≈ 795 K`) separated by ~11.6 hours in phase from the outer single-transit event.
+* **Gaia DR3 Astrometry & Wide-Binary Context:** Cross-matching with Gaia DR3 confirms the primary host (`Gaia DR3 838969741847017472`) is an astrometrically clean single star (**`RUWE = 1.064`**) in a co-moving **`~732 AU` wide M-dwarf binary** with **`Gaia DR3 838969810566494336`** (`sep = 7.54"`, `parallax = 10.150` vs. `10.160 mas`, `RV = -78.03` vs. `-78.10 km/s`, `ΔG = +1.91 mag`). Sub-arcsecond detector centroid stability (**`0.08"`** shift) confirms the transit occurs on the primary star rather than the wide companion.
+* **Submission-Ready Artifacts:** Automatically generated an ExoFOP-TESS Markdown submission dossier (`data/gold/ingest_date=2026-12-18/ctoi_dossier_TIC354032501.md`), a bulk-upload CSV (`data/gold/ingest_date=2026-12-18/TIC354032501_02_ctoi.csv`), and diagnostic plots.
+
 
 ### Automated Vetting Output (`src/ctoi_vetter.py`)
 ```text
