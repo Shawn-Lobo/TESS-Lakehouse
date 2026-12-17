@@ -104,6 +104,9 @@ TESS-Lakehouse/
 │   └── CTOI_TRACKER.md                  # Human-readable global CTOI discovery/vetting funnel
 ├── sql/
 │   └── habitable_zone_candidates.sql    # Serverless Athena ranking & multi-planet join query
+├── scripts/
+│   ├── run_daily_ctoi.bat               # Windows batch automation for daily CTOI sweep + deep vetting (--nopause supported)
+│   └── run_weekly_pipeline.bat          # Windows batch automation for weekly NASA ETL, BLS scan & AI brief
 ├── src/
 │   ├── storage.py                       # Shared S3 / local Silver Parquet lookup helpers
 │   ├── ingest_nasa.py                   # NASA TAP API ingestion -> S3 Bronze / Local
@@ -153,6 +156,18 @@ python src/bedrock_analyst.py --ask "Which unconfirmed rocky habitable zone cand
 python src/ctoi_discovery.py
 python src/ctoi_vetter.py
 
+```
+
+### Windows Automation Scripts (`scripts/`)
+For one-click execution or unattended **Windows Task Scheduler** runs (pass `--nopause` to exit automatically without waiting for a keypress):
+
+```bat
+:: Daily blind CTOI discovery sweep (100 stars) + automated deep vetting
+scripts\run_daily_ctoi.bat
+
+:: Weekly NASA TAP ingestion, Silver Parquet transform, BLS scan & AI vetting brief
+:: Recommended: Fridays at 10:00 AM GST (06:00 UTC) — catches NASA's Thursday US Pacific weekly release 30 mins before the 06:30 UTC Glue Crawler
+scripts\run_weekly_pipeline.bat
 ```
 
 ### 2. Run Lint & Offline Unit Tests
