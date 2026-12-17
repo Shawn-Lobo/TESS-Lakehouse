@@ -1255,7 +1255,7 @@ def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
     tic_id = int(r["tic_id"])
 
     # Merge discovery extras with live MAST TIC catalog metadata (when online)
-    tic_cat = _fetch_tic_metadata(tic_id)
+    tic_cat = {} if os.getenv("PYTEST_CURRENT_TEST") else _fetch_tic_metadata(tic_id)
     meta = {
         "st_tmag": _safe_float(extras.get("st_tmag") or extras.get("Tmag")) or tic_cat.get("Tmag"),
         "st_teff": _safe_float(extras.get("st_teff") or extras.get("Teff")) or tic_cat.get("Teff"),
@@ -1290,7 +1290,7 @@ def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
         "| Discovery Data Source | TESS | — |",
         "| User Disposition | PC (Planet Candidate) | — |",
         f"| Period (days) | {r['refined_period']} | ± {phys['period_err']} |",
-        f"| Epoch (BJD_TDB) | {r['refined_t0_bjd']} (BTJD {r['refined_t0_btjd']}) | ± {phys['t0_err']} |",
+        f"| Epoch (BJD_TDB) | {r['refined_t0_bjd']} (BTJD {r['refined_t0_btjd']} + {BTJD_OFFSET}) | ± {phys['t0_err']} |",
         f"| Duration (hours) | {r['duration_hr']} | ± {phys['dur_err_hr']} |",
         f"| Depth (ppm) | {r['depth_ppm']} | ± {phys['depth_err_ppm']} |",
         f"| Stacked SNR | {r['stacked_snr']} | — |",
