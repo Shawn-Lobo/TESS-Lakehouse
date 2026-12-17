@@ -640,8 +640,11 @@ def summarise_epochs(epochs: list[EpochResult]) -> CheckResult:
     }
     if len(observed) == 0:
         return CheckResult("fail", "0 clean transit windows observed; signal confined to trimmed orbit edges or downlink gaps", metrics)
+    if n_dip == 0:
+        return CheckResult("fail", f"0 confirmed dips across {len(observed)} clean transit window(s)", metrics)
     if len(observed) < MIN_DIPS_REQUIRED:
         return CheckResult("review", f"only {len(observed)} clean transit window(s) observed", metrics)
+
 
     reasons = []
     if n_dip < MIN_DIPS_REQUIRED:
