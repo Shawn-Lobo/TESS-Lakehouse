@@ -77,7 +77,7 @@ flowchart LR
 * **Multi-Core Coarse-to-Fine BLS Transit Verification (`src/lightcurve_scanner.py`):** Downloads real TESS photometry from MAST via `lightkurve`, stitches and detrends multi-sector light curves, and runs a hardware-agnostic `ProcessPoolExecutor` (`min(60, os.cpu_count() or 1)`) **two-stage coarse-to-fine Box Least Squares (BLS)** periodogram—delivering a **~34× speedup** on multi-year sector gaps while recovering true orbital periods (such as resolving the ~39.90-day true period of duo-transit candidate **TOI 4353.01 / TIC 176797879** at `SDE = 22.53`).
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
 * **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`.
-* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (`SPOC -> TESS-SPOC -> QLP`) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring `mom_centr1/2` centroid shifts (`<= 2.0"`), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs plus ready-to-submit ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`).
+* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (SPOC -> TESS-SPOC -> QLP, with a background-subtracted, PCA-detrended TESScut FFI cutout fallback and custom image-moment centroid extraction for faint FFI-only stars) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring `mom_centr1/2` centroid shifts (`<= 2.0"`), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs plus ready-to-submit ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`).
 * **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_tracker.csv` and `data/CTOI_tracker.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
@@ -101,14 +101,15 @@ TESS-Lakehouse/
 │   ├── tess_lifetime_records.csv        # Deduplicated (tic_id, toi) lifetime discovery CSV
 │   ├── LIFETIME_DISCOVERIES.md          # Human-readable lifetime summary & Top 20 HZ table
 │   ├── ctoi_tracker.csv                 # Cumulative CTOI sweep & vetting funnel metrics
-│   └── CTOI_TRACKER.md                  # Human-readable global CTOI discovery/vetting funnel
+│   └── CTOI_TRACKER.md                  # Human-readable global CTOI discovery/vetting tracker
 ├── sql/
 │   └── habitable_zone_candidates.sql    # Serverless Athena ranking & multi-planet join query
 ├── scripts/
-│   ├── run_daily_ctoi.bat               # Windows batch automation for daily CTOI sweep + deep vetting (--nopause supported)
-│   └── run_weekly_pipeline.bat          # Windows batch automation for weekly NASA ETL, BLS scan & AI brief
+│   ├── run_daily_ctoi.bat               # Interactive multi-batch CTOI sweep + deep vetting with [R]etry & session logging
+│   └── run_weekly_pipeline.bat          # Weekly NASA ETL, BLS scan & AI brief with stage [R]etry & runtime logging
 ├── src/
 │   ├── storage.py                       # Shared S3 / local Silver Parquet lookup helpers
+│   ├── lambda_handler.py                # AWS Lambda entrypoint orchestrating weekly Bronze/Silver ETL
 │   ├── ingest_nasa.py                   # NASA TAP API ingestion -> S3 Bronze / Local
 │   ├── transform_parquet.py             # Cleaning, physics enrichment -> Snappy Parquet
 │   ├── lightcurve_scanner.py            # Multi-core MAST light-curve & BLS transit scanner
@@ -159,16 +160,17 @@ python src/ctoi_vetter.py
 ```
 
 ### Windows Automation Scripts (`scripts/`)
-For one-click execution or unattended **Windows Task Scheduler** runs (pass `--nopause` to exit automatically without waiting for a keypress):
+Both scripts work natively in **PowerShell 7** and **Command Prompt**, feature stage-isolated `[R]etry` recovery on transient MAST/TAP errors, and append run summaries (`Started`, `Finished`, `Elapsed`, `Status`) to gitignored local logs (`logs\daily_sweep.log` and `logs\weekly_pipeline.log`). Pass `--nopause` for unattended **Windows Task Scheduler** execution:
 
 ```bat
-:: Daily blind CTOI discovery sweep (100 stars) + automated deep vetting
+:: Interactive multi-batch CTOI discovery sweep (100 stars/batch) + automated deep vetting
 scripts\run_daily_ctoi.bat
 
 :: Weekly NASA TAP ingestion, Silver Parquet transform, BLS scan & AI vetting brief
 :: Recommended: Fridays at 10:00 AM GST (06:00 UTC) — catches NASA's Thursday US Pacific weekly release 30 mins before the 06:30 UTC Glue Crawler
 scripts\run_weekly_pipeline.bat
 ```
+
 
 ### 2. Run Lint & Offline Unit Tests
 ```bash
@@ -210,7 +212,7 @@ terraform destroy
 
 ## 🗺️ Roadmap (Planned Enhancements)
 
-- **Serverless AWS Lambda & EventBridge:** Package `ingest_nasa` and `transform_parquet` in Terraform with a container image or layer for scheduled Friday runs.
+- **Terraform Wiring for AWS Lambda & EventBridge:** Wire the `src/lambda_handler.py` entrypoint into `terraform/main.tf` with a container image or layer and EventBridge cron rule for serverless Friday runs.
 - **Multi-Survey Discovery Expansion (Roman, PLATO, K2/Kepler):** Extend BLS sweeps to archival K2/Kepler light curves and upcoming Nancy Grace Roman and PLATO survey datasets.
 - **Multi-Mission Vetting Cross-Match (Gaia, ZTF, HST/JWST):** Query Gaia DR3/DR4 astrometry (`RUWE`), ZTF baselines, and archival HST/JWST observations on MAST to rule out close binaries and flag atmospheric targets.
 
