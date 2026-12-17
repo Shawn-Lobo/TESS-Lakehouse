@@ -1250,31 +1250,15 @@ def _compute_exofop_physics_and_uncertainties(outcome: VettingOutcome, meta: dic
     }
 
 
-def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
+def build_dossier(
+    outcome: VettingOutcome,
+    extras: dict,
+    precomputed: tuple[dict, dict, int] | None = None,
+) -> str:
     r = outcome.row
     tic_id = int(r["tic_id"])
-
-    # Merge discovery extras with live MAST TIC catalog metadata (when online)
-    tic_cat = {} if os.getenv("PYTEST_CURRENT_TEST") else _fetch_tic_metadata(tic_id)
-    meta = {
-        "st_tmag": _safe_float(extras.get("st_tmag") or extras.get("Tmag")) or tic_cat.get("Tmag"),
-        "st_teff": _safe_float(extras.get("st_teff") or extras.get("Teff")) or tic_cat.get("Teff"),
-        "st_rad": _safe_float(extras.get("st_rad") or extras.get("rad")) or tic_cat.get("rad"),
-        "st_mass": _safe_float(extras.get("mass")) or tic_cat.get("mass"),
-        "st_logg": tic_cat.get("logg"),
-        "sy_dist": _safe_float(extras.get("sy_dist") or extras.get("d")) or tic_cat.get("d"),
-        "est_pl_rade": _safe_float(extras.get("est_pl_rade")),
-        "ra": tic_cat.get("ra"),
-        "dec": tic_cat.get("dec"),
-        "pmRA": tic_cat.get("pmRA"),
-        "pmDec": tic_cat.get("pmDec"),
-        "contratio": tic_cat.get("contratio") or _safe_float(r.get("catalog_contratio")),
-        "GAIA": tic_cat.get("GAIA"),
-    }
-
-    phys = _compute_exofop_physics_and_uncertainties(outcome, meta)
-    existing_ctois = int(r.get("exofop_same_tic_entries") or 0)
-    proposed_ctoi = f"{tic_id}.{existing_ctois + 1:02d}"
+    meta, phys, signal_idx = precomputed or _build_exofop_meta_and_physics(outcome, extras)
+    proposed_ctoi = f"{tic_id}.{signal_idx:02d}"
 
     lines = [
         f"# ExoFOP-TESS CTOI Submission Dossier: TIC {tic_id} (Proposed {proposed_ctoi})",
@@ -1362,6 +1346,84 @@ def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
     return "\n".join(lines)
 
 
+def _build_exofop_meta_and_physics(outcome: VettingOutcome, extras: dict) -> tuple[dict, dict, int]:
+    """Resolve merged TIC metadata, physical/uncertainty values, and CTOI signal index."""
+    r = outcome.row
+    tic_id = int(r["tic_id"])
+    tic_cat = {} if os.getenv("PYTEST_CURRENT_TEST") else _fetch_tic_metadata(tic_id)
+    meta = {
+        "st_tmag": _safe_float(extras.get("st_tmag") or extras.get("Tmag")) or tic_cat.get("Tmag"),
+        "st_teff": _safe_float(extras.get("st_teff") or extras.get("Teff")) or tic_cat.get("Teff"),
+        "st_rad": _safe_float(extras.get("st_rad") or extras.get("rad")) or tic_cat.get("rad"),
+        "st_mass": _safe_float(extras.get("mass")) or tic_cat.get("mass"),
+        "st_logg": tic_cat.get("logg"),
+        "sy_dist": _safe_float(extras.get("sy_dist") or extras.get("d")) or tic_cat.get("d"),
+        "est_pl_rade": _safe_float(extras.get("est_pl_rade")),
+        "ra": tic_cat.get("ra"),
+        "dec": tic_cat.get("dec"),
+        "pmRA": tic_cat.get("pmRA"),
+        "pmDec": tic_cat.get("pmDec"),
+        "contratio": tic_cat.get("contratio") or _safe_float(r.get("catalog_contratio")),
+        "GAIA": tic_cat.get("GAIA"),
+    }
+    phys = _compute_exofop_physics_and_uncertainties(outcome, meta)
+    signal_idx = int(r.get("exofop_same_tic_entries") or 0) + 1
+    return meta, phys, signal_idx
+
+
+def write_ctoi_upload_csv(
+    outcome: VettingOutcome,
+    extras: dict,
+    gold_dir: Path,
+    precomputed: tuple[dict, dict, int] | None = None,
+) -> Path:
+    """Write an ExoFOP-TESS bulk CTOI upload CSV (TIC<id>_0X_ctoi.csv) for a PASS candidate."""
+    r = outcome.row
+    tic_id = int(r["tic_id"])
+    meta, phys, signal_idx = precomputed or _build_exofop_meta_and_physics(outcome, extras)
+    proposed_ctoi = f"{tic_id}.{signal_idx:02d}"
+
+    notes = (
+        f"TESS-Lakehouse automated multi-sector vetting PASS ({r['n_sectors']} sectors: {r['sectors']}; "
+        f"SNR={r['stacked_snr']}; odd/even={r.get('odd_even_ratio', 'n/a')}; "
+        f"centroid={r.get('centroid_shift_arcsec', 'n/a')} arcsec)."
+    )
+
+    upload_row = {
+        "TIC": tic_id,
+        "CTOI": proposed_ctoi,
+        "Disp": "PC",
+        "Date": r["vetted_on"],
+        "User": "TESS-Lakehouse",
+        "Group": "TFOP",
+        "Tag": "TESS-Lakehouse",
+        "Prop Period": r["refined_period"],
+        "Prop Period Err": phys["period_err"],
+        "Prop Epoch": r["refined_t0_bjd"],
+        "Prop Epoch Err": phys["t0_err"],
+        "Prop Duration": r["duration_hr"],
+        "Prop Duration Err": phys["dur_err_hr"],
+        "Prop Depth": r["depth_ppm"],
+        "Prop Depth Err": phys["depth_err_ppm"],
+        "Prop Radius": phys["est_rade"] if phys["est_rade"] is not None else "",
+        "Prop Radius Err": "",
+        "Prop Insolation": phys["insol_earth"] if phys["insol_earth"] is not None else "",
+        "Prop Temp": phys["teq_k"] if phys["teq_k"] is not None else "",
+        "Prop SNR": r["stacked_snr"],
+        "Stellar Tmag": round(meta["st_tmag"], 4) if meta["st_tmag"] is not None else "",
+        "Stellar Teff": round(meta["st_teff"], 1) if meta["st_teff"] is not None else "",
+        "Stellar Radius": round(meta["st_rad"], 4) if meta["st_rad"] is not None else "",
+        "Stellar Mass": round(meta["st_mass"], 4) if meta["st_mass"] is not None else "",
+        "Notes": notes,
+    }
+
+    csv_path = gold_dir / f"TIC{tic_id}_{signal_idx:02d}_ctoi.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([upload_row]).to_csv(csv_path, index=False)
+    return csv_path
+
+
+
 def upload_to_s3_gold(local_path: Path, gold_dir: Path) -> None:
     bucket = os.environ.get("GOLD_BUCKET_NAME")
     if not bucket:
@@ -1392,13 +1454,18 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
         written.append(plot_transit_grid(tic, detr_view, outcome.epochs, outcome.ephemeris, outcome.checks, plots / f"TIC{tic}_transits.png"))
 
     if outcome.verdict == "PASS":
+        precomputed = _build_exofop_meta_and_physics(outcome, extras)
         dossier = gold_dir / f"ctoi_dossier_TIC{tic}.md"
-        dossier.write_text(build_dossier(outcome, extras), encoding="utf-8")
+        dossier.write_text(build_dossier(outcome, extras, precomputed=precomputed), encoding="utf-8")
         written.append(dossier)
+        written.append(write_ctoi_upload_csv(outcome, extras, gold_dir, precomputed=precomputed))
     for p in written:
         if p.suffix != ".png":
             upload_to_s3_gold(p, gold_dir)
     return written
+
+
+
 
 
 

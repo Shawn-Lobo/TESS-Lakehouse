@@ -1418,3 +1418,300 @@ def test_download_sectors_falls_back_to_tesscut_when_hlsp_empty(monkeypatch, tmp
     assert sectors[0].author == "TESScut"
     assert sectors[0].time.size == 80
     assert sectors[0].centr1 is not None and sectors[0].centr2 is not None
+
+
+import pytest
+
+from src.ctoi_vetter import (
+    BTJD_OFFSET,
+    CheckResult,
+    Ephemeris,
+    EpochResult,
+    VettingOutcome,
+)
+
+
+def _make_dummy_outcome(tic_id: int, verdict: str, existing_ctois: int = 0) -> VettingOutcome:
+    period = 3.14159
+    t0_btjd = 2890.123
+    ephem = Ephemeris(period=period, t0=t0_btjd, duration=2.5 / 24.0, depth=0.0012)
+    row = {
+        "tic_id": tic_id,
+        "input_period": period,
+        "input_t0_btjd": t0_btjd,
+        "refined_period": round(period, 6),
+        "refined_t0_btjd": round(t0_btjd, 6),
+        "refined_t0_bjd": round(t0_btjd + BTJD_OFFSET, 6),
+        "duration_hr": 2.5,
+        "depth_ppm": 1200.0,
+        "stacked_snr": 12.4,
+        "n_sectors": 2,
+        "sectors": "14,15",
+        "latest_sector": 15,
+        "exofop_same_tic_entries": existing_ctois,
+        "odd_even_ratio": 0.98,
+        "centroid_shift_arcsec": 0.45,
+        "verdict": verdict,
+        "vetted_on": "2026-12-17",
+    }
+    epochs = [
+        EpochResult(sector=14, epoch=0, t_center=t0_btjd, n_in=75, n_expected=75, depth_ppm=1200.0, snr=8.8, status="dip"),
+        EpochResult(sector=15, epoch=10, t_center=t0_btjd + 10 * period, n_in=75, n_expected=75, depth_ppm=1190.0, snr=8.7, status="dip"),
+    ]
+    checks = {"epoch_consistency": CheckResult(status="pass", detail="2/2 clean windows show a dip")}
+    return VettingOutcome(
+        row=row,
+        ephemeris=ephem,
+        sectors=[],
+        epochs=epochs,
+        checks=checks,
+        verdict=verdict,
+    )
+
+
+def test_write_outputs_creates_ctoi_csv_only_on_pass(tmp_path, monkeypatch):
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+    extras = {"Tmag": 10.5, "Teff": 5600.0, "rad": 1.02, "mass": 0.99}
+
+    # 1. PASS candidate (first signal on TIC) -> writes dossier AND TIC<id>_01_ctoi.csv
+    pass_tic = 320536559
+    pass_dir = tmp_path / "pass_run"
+    written_pass = write_outputs(
+        _make_dummy_outcome(pass_tic, verdict="PASS", existing_ctois=0),
+        extras=extras,
+        gold_dir=pass_dir,
+        make_plots=False,
+    )
+
+    expected_csv = pass_dir / f"TIC{pass_tic}_01_ctoi.csv"
+    expected_dossier = pass_dir / f"ctoi_dossier_TIC{pass_tic}.md"
+    assert expected_csv in written_pass and expected_csv.exists()
+    assert expected_dossier in written_pass and expected_dossier.exists()
+
+    df = pd.read_csv(expected_csv, dtype={"CTOI": str})
+    assert len(df) == 1
+    assert int(df.loc[0, "TIC"]) == pass_tic
+    assert df.loc[0, "CTOI"] == f"{pass_tic}.01"
+    assert df.loc[0, "Disp"] == "PC"
+    assert df.loc[0, "Prop Period"] == pytest.approx(3.14159)
+    assert df.loc[0, "Prop Epoch"] == pytest.approx(2890.123 + BTJD_OFFSET)
+    assert df.loc[0, "Prop Depth"] == pytest.approx(1200.0)
+
+    # 2. Multi-planet PASS candidate (1 existing ExoFOP entry) -> TIC<id>_02_ctoi.csv and CTOI <id>.02
+    multi_tic = 987654321
+    multi_dir = tmp_path / "multi_planet_run"
+    written_multi = write_outputs(
+        _make_dummy_outcome(multi_tic, verdict="PASS", existing_ctois=1),
+        extras=extras,
+        gold_dir=multi_dir,
+        make_plots=False,
+    )
+
+    expected_multi_csv = multi_dir / f"TIC{multi_tic}_02_ctoi.csv"
+    assert expected_multi_csv in written_multi and expected_multi_csv.exists()
+    assert not (multi_dir / f"TIC{multi_tic}_01_ctoi.csv").exists()
+
+    df_multi = pd.read_csv(expected_multi_csv, dtype={"CTOI": str})
+    assert int(df_multi.loc[0, "TIC"]) == multi_tic
+    assert df_multi.loc[0, "CTOI"] == f"{multi_tic}.02"
+    assert f"Proposed {multi_tic}.02" in (multi_dir / f"ctoi_dossier_TIC{multi_tic}.md").read_text(encoding="utf-8")
+
+    # 3. REVIEW and FAIL candidates -> omit both dossier and TIC<id>_01_ctoi.csv
+    for non_pass_verdict, tic_id in (("REVIEW", 111222333), ("FAIL", 444555666)):
+        out_dir = tmp_path / f"{non_pass_verdict.lower()}_run"
+        written = write_outputs(
+            _make_dummy_outcome(tic_id, verdict=non_pass_verdict),
+            extras=extras,
+            gold_dir=out_dir,
+            make_plots=False,
+        )
+        assert not (out_dir / f"TIC{tic_id}_01_ctoi.csv").exists()
+        assert not (out_dir / f"ctoi_dossier_TIC{tic_id}.md").exists()
+        assert all(not p.name.endswith("_ctoi.csv") for p in written)
+
+
+from src.ctoi_tracker import reclassify_vetted_candidate
+
+
+def test_reclassify_vetted_candidate_pass_generates_dossier_and_ctoi_csv(tmp_path, monkeypatch):
+    """Promoting a REVIEW candidate to PASS writes both the Markdown dossier and TIC<id>_01_ctoi.csv."""
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+
+    gold_root = tmp_path / "data" / "gold"
+    part_dir = gold_root / "ingest_date=2026-12-17"
+    part_dir.mkdir(parents=True)
+
+    tic_id = 320536559
+    vetted_csv = part_dir / "ctoi_vetted_results.csv"
+    pd.DataFrame(
+        [
+            {
+                "tic_id": tic_id,
+                "input_period": 3.14159,
+                "refined_period": 3.14159,
+                "refined_t0_btjd": 2890.123,
+                "refined_t0_bjd": 2890.123 + BTJD_OFFSET,
+                "duration_hr": 2.5,
+                "depth_ppm": 1200.0,
+                "stacked_snr": 12.4,
+                "n_sectors": 2,
+                "sectors": "14,15",
+                "n_epochs_dip": 4,
+                "exofop_same_tic_entries": 0,
+                "odd_even_ratio": 0.98,
+                "centroid_shift_arcsec": 0.45,
+                "ctx_st_tmag": 10.5,
+                "ctx_st_teff": 5600.0,
+                "ctx_st_rad": 1.02,
+                "ctx_mass": 0.99,
+                "verdict": "REVIEW",
+                "vetted_on": "2026-12-17",
+            }
+        ]
+    ).to_csv(vetted_csv, index=False)
+
+    funnel_csv = tmp_path / "data" / "ctoi_tracker.csv"
+    funnel_md = tmp_path / "data" / "CTOI_TRACKER.md"
+
+    updated_path = reclassify_vetted_candidate(
+        tic_id=tic_id,
+        new_verdict="PASS",
+        note="Clean multi-sector dips confirmed on visual plot inspection",
+        gold_root=gold_root,
+        csv_path=funnel_csv,
+        md_path=funnel_md,
+        pool_dir=tmp_path / "empty_pool",
+    )
+
+    assert updated_path == vetted_csv
+    updated_df = pd.read_csv(vetted_csv)
+    assert updated_df.loc[0, "verdict"] == "PASS"
+    assert "visual plot inspection" in updated_df.loc[0, "review_note"]
+
+    dossier_path = part_dir / f"ctoi_dossier_TIC{tic_id}.md"
+    ctoi_csv_path = part_dir / f"TIC{tic_id}_01_ctoi.csv"
+    assert dossier_path.exists()
+    assert ctoi_csv_path.exists()
+
+    ctoi_df = pd.read_csv(ctoi_csv_path, dtype={"CTOI": str})
+    assert len(ctoi_df) == 1
+    assert int(ctoi_df.loc[0, "TIC"]) == tic_id
+    assert ctoi_df.loc[0, "CTOI"] == f"{tic_id}.01"
+    assert ctoi_df.loc[0, "Disp"] == "PC"
+    assert ctoi_df.loc[0, "Prop Period"] == pytest.approx(3.14159)
+    assert ctoi_df.loc[0, "Prop Epoch"] == pytest.approx(2890.123 + BTJD_OFFSET)
+    assert "visual plot inspection" in ctoi_df.loc[0, "Notes"]
+
+    funnel_df = pd.read_csv(funnel_csv)
+    assert int(funnel_df.loc[0, "vetted_pass"]) == 1
+    assert int(funnel_df.loc[0, "vetted_review"]) == 0
+
+
+
+
+def test_reclassify_vetted_candidate_pass_and_fail(tmp_path, monkeypatch):
+    """Promoting REVIEW -> PASS writes dossier + TIC<id>_01_ctoi.csv; REVIEW -> FAIL creates neither."""
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+
+    gold_root = tmp_path / "data" / "gold"
+    part_dir = gold_root / "ingest_date=2026-12-17"
+    part_dir.mkdir(parents=True)
+
+    pass_tic = 320536559
+    fail_tic = 444555666
+    vetted_csv = part_dir / "ctoi_vetted_results.csv"
+    pd.DataFrame(
+        [
+            {
+                "tic_id": pass_tic,
+                "input_period": 3.14159,
+                "refined_period": 3.14159,
+                "refined_t0_btjd": 2890.123,
+                "refined_t0_bjd": 2890.123 + BTJD_OFFSET,
+                "duration_hr": 2.5,
+                "depth_ppm": 1200.0,
+                "stacked_snr": 12.4,
+                "n_sectors": 2,
+                "sectors": "14,15",
+                "n_epochs_dip": 4,
+                "exofop_same_tic_entries": 0,
+                "odd_even_ratio": 0.98,
+                "centroid_shift_arcsec": 0.45,
+                "ctx_st_tmag": 10.5,
+                "ctx_st_teff": 5600.0,
+                "ctx_st_rad": 1.02,
+                "ctx_mass": 0.99,
+                "verdict": "REVIEW",
+                "vetted_on": "2026-12-17",
+            },
+            {
+                "tic_id": fail_tic,
+                "input_period": 4.5678,
+                "refined_period": 4.5678,
+                "refined_t0_btjd": 2891.5,
+                "refined_t0_bjd": 2891.5 + BTJD_OFFSET,
+                "duration_hr": 3.0,
+                "depth_ppm": 1800.0,
+                "stacked_snr": 9.1,
+                "n_sectors": 1,
+                "sectors": "14",
+                "verdict": "REVIEW",
+                "vetted_on": "2026-12-17",
+            },
+        ]
+    ).to_csv(vetted_csv, index=False)
+
+    funnel_csv = tmp_path / "data" / "ctoi_tracker.csv"
+    funnel_md = tmp_path / "data" / "CTOI_TRACKER.md"
+
+    # 1. Promote REVIEW -> PASS
+    updated_path = reclassify_vetted_candidate(
+        tic_id=pass_tic,
+        new_verdict="PASS",
+        note="Clean multi-sector dips confirmed on visual plot inspection",
+        gold_root=gold_root,
+        csv_path=funnel_csv,
+        md_path=funnel_md,
+        pool_dir=tmp_path / "empty_pool",
+    )
+
+    assert updated_path == vetted_csv
+    dossier_path = part_dir / f"ctoi_dossier_TIC{pass_tic}.md"
+    ctoi_csv_path = part_dir / f"TIC{pass_tic}_01_ctoi.csv"
+    assert dossier_path.exists()
+    assert ctoi_csv_path.exists()
+
+    ctoi_df = pd.read_csv(ctoi_csv_path, dtype={"CTOI": str})
+    assert len(ctoi_df) == 1
+    assert int(ctoi_df.loc[0, "TIC"]) == pass_tic
+    assert ctoi_df.loc[0, "CTOI"] == f"{pass_tic}.01"
+    assert ctoi_df.loc[0, "Disp"] == "PC"
+    assert ctoi_df.loc[0, "Prop Period"] == pytest.approx(3.14159)
+    assert ctoi_df.loc[0, "Prop Epoch"] == pytest.approx(2890.123 + BTJD_OFFSET)
+    assert "visual plot inspection" in ctoi_df.loc[0, "Notes"]
+
+    # 2. Reject REVIEW -> FAIL (must NOT create dossier or _ctoi.csv)
+    reclassify_vetted_candidate(
+        tic_id=fail_tic,
+        new_verdict="FAIL",
+        note="Crowded neighbor contamination confirmed",
+        gold_root=gold_root,
+        csv_path=funnel_csv,
+        md_path=funnel_md,
+        pool_dir=tmp_path / "empty_pool",
+    )
+
+    assert not (part_dir / f"ctoi_dossier_TIC{fail_tic}.md").exists()
+    assert not (part_dir / f"TIC{fail_tic}_01_ctoi.csv").exists()
+
+    updated_df = pd.read_csv(vetted_csv)
+    verdicts_by_tic = dict(zip(updated_df["tic_id"], updated_df["verdict"]))
+    assert verdicts_by_tic[pass_tic] == "PASS"
+    assert verdicts_by_tic[fail_tic] == "FAIL"
+
+    funnel_df = pd.read_csv(funnel_csv)
+    assert int(funnel_df.loc[0, "vetted_pass"]) == 1
+    assert int(funnel_df.loc[0, "vetted_fail"]) == 1
+    assert int(funnel_df.loc[0, "vetted_review"]) == 0
+
+

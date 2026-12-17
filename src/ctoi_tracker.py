@@ -110,6 +110,105 @@ def _write_manual_pass_dossier(row: dict[str, object], out_dir: Path, note: str 
     return dossier_path
 
 
+def _write_manual_pass_ctoi_csv(row: dict[str, object], out_dir: Path, note: str | None = None) -> Path:
+    """Generate an ExoFOP-TESS bulk CTOI upload CSV (TIC<id>_0X_ctoi.csv) on manual PASS promotion."""
+    import math
+
+    tic_str = _normalize_single_tic(row.get("tic_id", ""))
+    tic_id = int(tic_str)
+
+    raw_existing = pd.to_numeric(row.get("exofop_same_tic_entries"), errors="coerce")
+    signal_idx = (int(raw_existing) if pd.notna(raw_existing) else 0) + 1
+    proposed_ctoi = f"{tic_id}.{signal_idx:02d}"
+
+    period = pd.to_numeric(row.get("refined_period") or row.get("input_period"), errors="coerce")
+    t0_bjd = pd.to_numeric(row.get("refined_t0_bjd"), errors="coerce")
+    dur_hr = pd.to_numeric(row.get("duration_hr"), errors="coerce")
+    depth_ppm = pd.to_numeric(row.get("depth_ppm"), errors="coerce")
+    snr = pd.to_numeric(row.get("stacked_snr"), errors="coerce")
+
+    eff_snr = max(float(snr), 1.0) if pd.notna(snr) else 1.0
+    t0_err = round((float(dur_hr) / 24.0) / (2.0 * eff_snr), 6) if pd.notna(dur_hr) else ""
+    n_dips = pd.to_numeric(row.get("n_epochs_dip"), errors="coerce")
+    period_err = (
+        round(math.sqrt(2.0) * t0_err / max(int(n_dips) - 1, 1), 6)
+        if t0_err != "" and pd.notna(n_dips) and int(n_dips) >= 2
+        else t0_err
+    )
+    dur_err_hr = round(float(dur_hr) / eff_snr, 3) if pd.notna(dur_hr) else ""
+    depth_err_ppm = round(float(depth_ppm) / eff_snr, 1) if pd.notna(depth_ppm) else ""
+
+    st_tmag = pd.to_numeric(row.get("ctx_st_tmag") or row.get("ctx_Tmag"), errors="coerce")
+    st_teff = pd.to_numeric(row.get("ctx_st_teff") or row.get("ctx_Teff"), errors="coerce")
+    st_rad = pd.to_numeric(row.get("ctx_st_rad") or row.get("ctx_rad"), errors="coerce")
+    st_mass = pd.to_numeric(row.get("ctx_mass"), errors="coerce")
+    est_rade = pd.to_numeric(row.get("ctx_est_pl_rade"), errors="coerce")
+    if pd.isna(est_rade) and pd.notna(st_rad) and pd.notna(depth_ppm) and float(depth_ppm) > 0:
+        est_rade = round(float(st_rad) * 109.076 * math.sqrt(float(depth_ppm) / 1e6), 2)
+
+    eff_mass = float(st_mass) if pd.notna(st_mass) and float(st_mass) > 0 else (
+        float(st_rad) if pd.notna(st_rad) and float(st_rad) > 0 else None
+    )
+    insol_earth = None
+    teq_k = None
+    if (
+        eff_mass is not None
+        and pd.notna(period)
+        and float(period) > 0
+        and pd.notna(st_rad)
+        and float(st_rad) > 0
+        and pd.notna(st_teff)
+        and float(st_teff) > 0
+    ):
+        a_au = (eff_mass * ((float(period) / 365.25) ** 2)) ** (1.0 / 3.0)
+        lum_sun = (float(st_rad) ** 2) * ((float(st_teff) / 5772.0) ** 4)
+        insol_earth = round(lum_sun / (a_au ** 2), 2)
+        teq_k = round(
+            float(st_teff) * math.sqrt((float(st_rad) * 0.00465047) / (2.0 * a_au)) * (0.7 ** 0.25),
+            1,
+        )
+
+    vetted_on = str(row.get("vetted_on") or datetime.now(UTC).strftime("%Y-%m-%d"))
+    note_suffix = f" Reviewer note: {note.strip()}." if note and note.strip() else ""
+    notes = (
+        f"TESS-Lakehouse manual review PASS ({row.get('n_sectors', 'n/a')} sectors: {row.get('sectors', 'n/a')}; "
+        f"SNR={row.get('stacked_snr', 'n/a')}; odd/even={row.get('odd_even_ratio', 'n/a')}; "
+        f"centroid={row.get('centroid_shift_arcsec', 'n/a')} arcsec).{note_suffix}"
+    )
+
+    upload_row = {
+        "TIC": tic_id,
+        "CTOI": proposed_ctoi,
+        "Disp": "PC",
+        "Date": vetted_on,
+        "User": "TESS-Lakehouse",
+        "Group": "TFOP",
+        "Tag": "TESS-Lakehouse",
+        "Prop Period": float(period) if pd.notna(period) else "",
+        "Prop Period Err": period_err,
+        "Prop Epoch": float(t0_bjd) if pd.notna(t0_bjd) else "",
+        "Prop Epoch Err": t0_err,
+        "Prop Duration": float(dur_hr) if pd.notna(dur_hr) else "",
+        "Prop Duration Err": dur_err_hr,
+        "Prop Depth": float(depth_ppm) if pd.notna(depth_ppm) else "",
+        "Prop Depth Err": depth_err_ppm,
+        "Prop Radius": float(est_rade) if pd.notna(est_rade) else "",
+        "Prop Radius Err": "",
+        "Prop Insolation": insol_earth if insol_earth is not None else "",
+        "Prop Temp": teq_k if teq_k is not None else "",
+        "Prop SNR": float(snr) if pd.notna(snr) else "",
+        "Stellar Tmag": round(float(st_tmag), 4) if pd.notna(st_tmag) else "",
+        "Stellar Teff": round(float(st_teff), 1) if pd.notna(st_teff) else "",
+        "Stellar Radius": round(float(st_rad), 4) if pd.notna(st_rad) else "",
+        "Stellar Mass": round(float(st_mass), 4) if pd.notna(st_mass) else "",
+        "Notes": notes,
+    }
+
+    csv_path = out_dir / f"TIC{tic_id}_{signal_idx:02d}_ctoi.csv"
+    pd.DataFrame([upload_row]).to_csv(csv_path, index=False)
+    return csv_path
+
+
 def reclassify_vetted_candidate(
     tic_id: str | int,
     new_verdict: str,
@@ -156,7 +255,18 @@ def reclassify_vetted_candidate(
     if verdict == "PASS":
         latest_row = target_df.loc[match_mask].iloc[-1].to_dict()
         dossier_path = _write_manual_pass_dossier(latest_row, target_csv.parent, note=note)
+        ctoi_csv_path = _write_manual_pass_ctoi_csv(latest_row, target_csv.parent, note=note)
         logger.info("Generated ExoFOP submission dossier: %s", dossier_path)
+        logger.info("Generated ExoFOP CTOI upload CSV: %s", ctoi_csv_path)
+
+        target_bucket = (gold_bucket or os.getenv("GOLD_BUCKET_NAME", "")).strip()
+        if target_bucket:
+            try:
+                s3 = boto3.client("s3")
+                for artifact in (dossier_path, ctoi_csv_path):
+                    s3.upload_file(str(artifact), target_bucket, f"{target_csv.parent.name}/{artifact.name}")
+            except (ClientError, BotoCoreError, OSError) as exc:
+                logger.warning("S3 upload skipped for promoted PASS artifacts: %s", exc)
 
     update_ctoi_ledger(
         gold_root=gold_root,
@@ -166,6 +276,7 @@ def reclassify_vetted_candidate(
         pool_dir=pool_dir,
     )
     return target_csv
+
 
 
 def compute_ctoi_stats(
