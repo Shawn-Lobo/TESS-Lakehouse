@@ -19,6 +19,7 @@ import lightkurve as lk
 import numpy as np
 import pandas as pd
 from astropy.timeseries import BoxLeastSquares
+from astropy.units import UnitsWarning
 from astropy.utils.data import conf as astropy_data_conf
 from astropy.utils.exceptions import AstropyDeprecationWarning
 from astroquery.exceptions import RemoteServiceError
@@ -30,6 +31,7 @@ astropy_data_conf.compute_hash_block_size = 65536
 
 warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*', category=AstropyDeprecationWarning,)
+warnings.filterwarnings("ignore", category=UnitsWarning)
 
 
 logging.getLogger("lightkurve").setLevel(logging.ERROR)
@@ -183,8 +185,26 @@ def fetch_and_prepare_lightcurve(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        search = lk.search_lightcurve(target_label, mission="TESS")
-        if len(search) == 0:
+        search = None
+        for attempt in range(3):
+            try:
+                search = lk.search_lightcurve(target_label, mission="TESS")
+                break
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                TimeoutError,
+                RemoteServiceError,
+                LightkurveError,
+            ):
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
+
+        if search is None or len(search) == 0:
             logger.info("No TESS light curves found on MAST for %s", target_label)
             return {"tic_id": clean_tic, "sectors_analyzed": 0, "status": "no_mast_data"}
 
@@ -197,8 +217,25 @@ def fetch_and_prepare_lightcurve(
         else:
             selected = search[:max_sectors]
 
-        with _DOWNLOAD_LOCK:
-            lc_collection = selected.download_all(download_dir=str(cache_dir))
+        lc_collection = None
+        for attempt in range(3):
+            try:
+                with _DOWNLOAD_LOCK:
+                    lc_collection = selected.download_all(download_dir=str(cache_dir))
+                break
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                TimeoutError,
+                RemoteServiceError,
+                LightkurveError,
+            ):
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
 
         if lc_collection is None or len(lc_collection) == 0:
             return {"tic_id": clean_tic, "sectors_analyzed": 0, "status": "download_empty"}

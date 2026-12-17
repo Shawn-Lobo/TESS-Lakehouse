@@ -9,6 +9,7 @@ import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import matplotlib
+from astropy.units import UnitsWarning
 from astropy.utils.exceptions import AstropyDeprecationWarning
 
 matplotlib.use("Agg")
@@ -22,6 +23,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 socket.setdefaulttimeout(30.0)
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*', category=AstropyDeprecationWarning)
+warnings.filterwarnings("ignore", category=UnitsWarning)
 
 import astropy.units as u
 import boto3
@@ -438,7 +440,7 @@ def run_blind_ctoi_sweep(
 
     target_rows = [row for _, row in targets.iterrows()]
     use_prefetch = scan_tic_lightcurve is _ORIG_SCAN_TIC_LIGHTCURVE
-    prefetch_workers = min(6, max(1, total)) if use_prefetch else 1
+    prefetch_workers = min(3, max(1, total)) if use_prefetch else 1
 
     def _prefetch_star(tic_val: str, stagger_sec: float = 0.0) -> dict[str, Any]:
         time.sleep(stagger_sec + random.uniform(0.15, 0.45))

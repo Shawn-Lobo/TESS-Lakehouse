@@ -1411,7 +1411,7 @@ def test_download_sectors_falls_back_to_tesscut_when_hlsp_empty(monkeypatch, tmp
 
     sectors = vetter.download_sectors(tic_id=436854143, max_sectors=5)
 
-    assert searched_authors == ["SPOC", "TESS-SPOC", "QLP"]
+    assert searched_authors == [None]
     assert tesscut_called == ["TIC 436854143"]
     assert len(sectors) == 1
     assert sectors[0].sector == 72

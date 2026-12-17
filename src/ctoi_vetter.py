@@ -38,11 +38,14 @@ import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 
+from astropy.units import UnitsWarning
+
 _DOWNLOAD_LOCK = threading.Lock()
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*')
 warnings.filterwarnings("ignore", message=".*The light curve appears to be zero-centered.*")
 warnings.filterwarnings("ignore", message=".*Query returned no results.*")
+warnings.filterwarnings("ignore", category=UnitsWarning)
 
 
 
@@ -318,21 +321,25 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
     MAST_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     best: dict[int, tuple[tuple[int, float], str, object]] = {}
-    for rank, author in enumerate(AUTHOR_PREFERENCE):
-        result = None
-        for attempt in range(3):
-            try:
-                result = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author=author)
-                break
-            except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
-                if attempt < 2:
-                    wall_time.sleep(2 ** attempt)
-                    continue
-                print(f"  [warn] {author} search failed for TIC {tic_id} after 3 attempts: {exc}", flush=True)
-        if result is None or len(result) == 0:
-            continue
+    author_rank = {auth: idx for idx, auth in enumerate(AUTHOR_PREFERENCE)}
+
+    result = None
+    for attempt in range(3):
+        try:
+            result = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS")
+            break
+        except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
+            if attempt < 2:
+                wall_time.sleep(2 ** attempt)
+                continue
+            print(f"  [warn] MAST light-curve search failed for TIC {tic_id} after 3 attempts: {exc}", flush=True)
+
+    if result is not None and len(result) > 0:
         table = result.table
         for i in range(len(result)):
+            author = str(table["author"][i]).strip()
+            if author not in author_rank:
+                continue
             sector = int(table["sequence_number"][i])
             if sector > 200:
                 continue
@@ -340,9 +347,10 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
                 exptime = float(table["exptime"][i])
             except (KeyError, ValueError, TypeError):
                 exptime = 120.0
-            key = (rank, abs(exptime - 120.0))
+            key = (author_rank[author], abs(exptime - 120.0))
             if sector not in best or key < best[sector][0]:
                 best[sector] = (key, author, result[i])
+
 
     # Fallback to raw FFI cutouts via TESScut when no pre-extracted HLSP light curve exists
     if not best:
@@ -1395,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
     summary: list[tuple[int, str]] = []
     start = wall_time.time()
     use_prefetch = vet_candidate is _ORIG_VET_CANDIDATE and len(targets) > 1
-    prefetch_workers = min(4, len(targets))
+    prefetch_workers = min(2, len(targets))
 
     def _prefetch_sectors(tic_val: int, stagger_sec: float = 0.0) -> list[SectorData]:
         wall_time.sleep(stagger_sec + random.uniform(0.25, 0.75))
