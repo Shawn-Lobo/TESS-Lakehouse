@@ -1161,31 +1161,181 @@ def upsert_results_csv(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     new.to_csv(path, index=False)
 
+SOLAR_RADIUS_AU = 0.00465047
+EARTH_RADII_PER_SOLAR_RADIUS = 109.076
+
+
+def _fetch_tic_metadata(tic_id: int) -> dict:
+    """Best-effort MAST TIC catalog lookup for ExoFOP dossier coordinates, mass, logg, and Gaia ID."""
+    try:
+        from astroquery.exceptions import RemoteServiceError
+        from astroquery.mast import Catalogs
+
+        tbl = Catalogs.query_criteria(catalog="Tic", ID=int(tic_id))
+        if len(tbl) == 0:
+            return {}
+        row = tbl[0]
+        out = {}
+        for col in ("ra", "dec", "pmRA", "pmDec", "Tmag", "Teff", "rad", "mass", "logg", "d", "contratio", "GAIA"):
+            if col in tbl.colnames:
+                val = row[col]
+                if col == "GAIA" and val is not None and str(val).strip() not in ("", "--", "nan", "None"):
+                    out["GAIA"] = str(val).strip()
+                else:
+                    fval = _safe_float(val)
+                    if fval is not None:
+                        out[col] = fval
+        return out
+    except (ImportError, OSError, ValueError, RuntimeError, KeyError, RemoteServiceError):
+        return {}
+
+
+def _compute_exofop_physics_and_uncertainties(outcome: VettingOutcome, meta: dict) -> dict:
+    """Compute 1-sigma ephemeris uncertainties, semi-major axis, S_Earth, and T_eq for ExoFOP."""
+    r = outcome.row
+    period = float(r["refined_period"])
+    dur_hr = float(r["duration_hr"])
+    dur_days = dur_hr / 24.0
+    depth_ppm = float(r["depth_ppm"])
+    snr = max(float(r["stacked_snr"]), 1.0)
+
+    # 1-sigma transit timing & parameter uncertainties (Carter et al. 2008 scaling)
+    t0_err = dur_days / (2.0 * snr)
+    dip_epochs = [e.epoch for e in outcome.epochs if e.status == "dip"]
+    n_cycles = (max(dip_epochs) - min(dip_epochs)) if len(dip_epochs) >= 2 else 0
+    period_err = (math.sqrt(2.0) * t0_err / n_cycles) if n_cycles > 0 else t0_err
+    depth_err_ppm = depth_ppm / snr
+    dur_err_hr = dur_hr / snr
+
+    st_rad = meta.get("st_rad")
+    st_mass = meta.get("st_mass") or (st_rad if st_rad is not None else None)
+    st_teff = meta.get("st_teff")
+
+    est_rade = meta.get("est_pl_rade")
+    if est_rade is None and st_rad is not None and depth_ppm > 0:
+        est_rade = round(st_rad * EARTH_RADII_PER_SOLAR_RADIUS * math.sqrt(depth_ppm / 1e6), 2)
+
+    a_au = None
+    a_over_rs = None
+    inc_deg = 90.0
+    if st_mass is not None and st_mass > 0 and period > 0:
+        # Kepler's 3rd Law: a (AU) = (M_star * P_yr^2)^(1/3)
+        p_yr = period / 365.25
+        a_au = (st_mass * (p_yr ** 2)) ** (1.0 / 3.0)
+        if st_rad is not None and st_rad > 0:
+            a_over_rs = a_au / (st_rad * SOLAR_RADIUS_AU)
+
+    lum_sun = None
+    insol_earth = None
+    teq_k = None
+    if st_rad is not None and st_rad > 0 and st_teff is not None and st_teff > 0:
+        lum_sun = (st_rad ** 2) * ((st_teff / 5772.0) ** 4)
+        if a_au is not None and a_au > 0:
+            insol_earth = lum_sun / (a_au ** 2)
+            # Equilibrium temperature assuming Bond albedo A_B = 0.3
+            teq_k = st_teff * math.sqrt((st_rad * SOLAR_RADIUS_AU) / (2.0 * a_au)) * ((1.0 - 0.3) ** 0.25)
+
+    return {
+        "period_err": round(period_err, 6),
+        "t0_err": round(t0_err, 6),
+        "dur_err_hr": round(dur_err_hr, 3),
+        "depth_err_ppm": round(depth_err_ppm, 1),
+        "est_rade": est_rade,
+        "a_au": round(a_au, 5) if a_au is not None else None,
+        "a_over_rs": round(a_over_rs, 2) if a_over_rs is not None else None,
+        "inc_deg": inc_deg,
+        "lum_sun": round(lum_sun, 5) if lum_sun is not None else None,
+        "insol_earth": round(insol_earth, 2) if insol_earth is not None else None,
+        "teq_k": round(teq_k, 1) if teq_k is not None else None,
+    }
+
 
 def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
     r = outcome.row
+    tic_id = int(r["tic_id"])
+
+    # Merge discovery extras with live MAST TIC catalog metadata (when online)
+    tic_cat = _fetch_tic_metadata(tic_id)
+    meta = {
+        "st_tmag": _safe_float(extras.get("st_tmag") or extras.get("Tmag")) or tic_cat.get("Tmag"),
+        "st_teff": _safe_float(extras.get("st_teff") or extras.get("Teff")) or tic_cat.get("Teff"),
+        "st_rad": _safe_float(extras.get("st_rad") or extras.get("rad")) or tic_cat.get("rad"),
+        "st_mass": _safe_float(extras.get("mass")) or tic_cat.get("mass"),
+        "st_logg": tic_cat.get("logg"),
+        "sy_dist": _safe_float(extras.get("sy_dist") or extras.get("d")) or tic_cat.get("d"),
+        "est_pl_rade": _safe_float(extras.get("est_pl_rade")),
+        "ra": tic_cat.get("ra"),
+        "dec": tic_cat.get("dec"),
+        "pmRA": tic_cat.get("pmRA"),
+        "pmDec": tic_cat.get("pmDec"),
+        "contratio": tic_cat.get("contratio") or _safe_float(r.get("catalog_contratio")),
+        "GAIA": tic_cat.get("GAIA"),
+    }
+
+    phys = _compute_exofop_physics_and_uncertainties(outcome, meta)
+    existing_ctois = int(r.get("exofop_same_tic_entries") or 0)
+    proposed_ctoi = f"{tic_id}.{existing_ctois + 1:02d}"
+
     lines = [
-        f"# ExoFOP-TESS CTOI Submission Dossier: TIC {r['tic_id']}",
+        f"# ExoFOP-TESS CTOI Submission Dossier: TIC {tic_id} (Proposed {proposed_ctoi})",
         "",
         f"_Generated by `src/ctoi_vetter.py` on {r['vetted_on']}. Verdict: **{outcome.verdict}**._",
         "",
-        "## Proposed ephemeris",
+        "## Proposed ExoFOP-TESS CTOI Submission Parameters",
         "",
-        "| Field | Value |",
-        "|---|---|",
-        f"| TIC ID | {r['tic_id']} |",
-        f"| Period (days) | {r['refined_period']} |",
-        f"| Epoch (BJD_TDB) | {r['refined_t0_bjd']} (BTJD {r['refined_t0_btjd']} + {BTJD_OFFSET}) |",
-        f"| Duration (hours) | {r['duration_hr']} |",
-        f"| Depth (ppm) | {r['depth_ppm']} |",
-        f"| Stacked SNR | {r['stacked_snr']} |",
-        f"| Sectors used ({r['n_sectors']}) | {r['sectors']} |",
+        "| ExoFOP Field | Value | Uncertainty (±) |",
+        "|---|---|---|",
+        f"| TIC ID | {tic_id} | — |",
+        f"| Proposed CTOI | {proposed_ctoi} | — |",
+        "| Discovery Data Source | TESS | — |",
+        "| User Disposition | PC (Planet Candidate) | — |",
+        f"| Period (days) | {r['refined_period']} | ± {phys['period_err']} |",
+        f"| Epoch (BJD_TDB) | {r['refined_t0_bjd']} (BTJD {r['refined_t0_btjd']}) | ± {phys['t0_err']} |",
+        f"| Duration (hours) | {r['duration_hr']} | ± {phys['dur_err_hr']} |",
+        f"| Depth (ppm) | {r['depth_ppm']} | ± {phys['depth_err_ppm']} |",
+        f"| Stacked SNR | {r['stacked_snr']} | — |",
+        f"| Sectors used ({r['n_sectors']}) | {r['sectors']} | — |",
     ]
-    if "est_pl_rade" in extras:
-        lines.append(f"| Estimated planet radius (R_Earth) | {extras['est_pl_rade']} |")
+    if phys["est_rade"] is not None:
+        lines.append(f"| Planet Radius (R_Earth) | {phys['est_rade']} | — |")
+    if phys["a_au"] is not None:
+        lines.append(f"| Semi-Major Axis (AU) | {phys['a_au']} | — |")
+    if phys["a_over_rs"] is not None:
+        lines.append(f"| Scaled Semi-Major Axis (a/R*) | {phys['a_over_rs']} | — |")
+    lines.append(f"| Orbital Inclination (deg, central est.) | {phys['inc_deg']} (b ≈ 0.0) | — |")
+    if phys["insol_earth"] is not None:
+        lines.append(f"| Insolation Flux (S_Earth) | {phys['insol_earth']} | — |")
+    if phys["teq_k"] is not None:
+        lines.append(f"| Equilibrium Temperature (K, A_B=0.3) | {phys['teq_k']} | — |")
+
+    lines += ["", "## Host Star & Astrometric Catalog Context", "", "| Parameter | Value |", "|---|---|"]
+    if meta["GAIA"]:
+        lines.append(f"| Gaia DR3 ID | {meta['GAIA']} |")
+    if meta["ra"] is not None and meta["dec"] is not None:
+        lines.append(f"| RA / Dec (J2000 deg) | {meta['ra']:.6f}, {meta['dec']:.6f} |")
+    if meta["pmRA"] is not None and meta["pmDec"] is not None:
+        lines.append(f"| Proper Motion (mas/yr) | RA: {meta['pmRA']:.3f}, Dec: {meta['pmDec']:.3f} |")
+    if meta["st_tmag"] is not None:
+        lines.append(f"| TESS Magnitude (Tmag) | {meta['st_tmag']:.4f} |")
+    if meta["sy_dist"] is not None:
+        lines.append(f"| Distance (pc) | {meta['sy_dist']:.2f} |")
+    if meta["st_teff"] is not None:
+        lines.append(f"| Effective Temperature (K) | {meta['st_teff']:.1f} |")
+    if meta["st_rad"] is not None:
+        lines.append(f"| Stellar Radius (R_Sun) | {meta['st_rad']:.4f} |")
+    if meta["st_mass"] is not None:
+        lines.append(f"| Stellar Mass (M_Sun) | {meta['st_mass']:.4f} |")
+    if meta["st_logg"] is not None:
+        lines.append(f"| Surface Gravity log(g) | {meta['st_logg']:.4f} |")
+    if phys["lum_sun"] is not None:
+        lines.append(f"| Stellar Luminosity (L_Sun) | {phys['lum_sun']} |")
+    if meta["contratio"] is not None:
+        lines.append(f"| TIC Contamination Ratio | {meta['contratio']:.4f} |")
+
     lines += ["", "## Vetting results", "", "| Check | Status | Detail |", "|---|---|---|"]
     for name, chk in outcome.checks.items():
         lines.append(f"| {name} | {chk.status.upper()} | {chk.detail} |")
+
     ctx = {k: extras[k] for k in CONTEXT_COLUMNS if k in extras}
     if ctx:
         lines += ["", "## Discovery-sweep context", ""]
@@ -1203,8 +1353,8 @@ def build_dossier(outcome: VettingOutcome, extras: dict) -> str:
         "",
         "## Diagnostic plots",
         "",
-        f"- `plots/TIC{r['tic_id']}_sectors.png`",
-        f"- `plots/TIC{r['tic_id']}_transits.png`",
+        f"- `plots/TIC{tic_id}_sectors.png`",
+        f"- `plots/TIC{tic_id}_transits.png`",
         "",
         "_Human review of the plots and a follow-up photometry / imaging plan are still required before submission._",
         "",
