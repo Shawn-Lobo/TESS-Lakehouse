@@ -36,6 +36,11 @@ import ssl
 import sys
 import threading
 import warnings
+
+from astroquery.mast import Observations
+
+Observations.TIMEOUT = 20  # seconds; prevents indefinite hangs on MAST/TESScut
+
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Self
 
