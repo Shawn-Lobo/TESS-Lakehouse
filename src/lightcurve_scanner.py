@@ -402,12 +402,18 @@ def scan_tic_lightcurve(
 
 
 def _format_duration(seconds: float) -> str:
-    """Format seconds as 'XX.Xs' under 60s, or 'Xm YYs' once >= 60s."""
+    """Format seconds as 'XX.Xs' (<60s), 'Xm YYs' (<1h), or 'Xh YYm ZZs' (>=1h)."""
+    if seconds >= 3600.0:
+        total_secs = int(seconds)
+        hours, rem = divmod(total_secs, 3600)
+        mins, secs = divmod(rem, 60)
+        return f"{hours}h {mins:02d}m {secs:02d}s"
     if seconds >= 60.0:
         mins = int(seconds // 60)
         secs = int(seconds % 60)
         return f"{mins}m {secs:02d}s"
     return f"{seconds:4.1f}s"
+
 
 
 def _is_interactive_tty() -> bool:

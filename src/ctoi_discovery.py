@@ -1,7 +1,6 @@
 import argparse
 import logging
 import os
-import sys
 import random
 import socket
 import threading
@@ -11,8 +10,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import matplotlib
 from astropy.units import UnitsWarning
-from astropy.utils.exceptions import AstropyDeprecationWarning
 from astropy.utils.console import conf as astropy_console_conf
+from astropy.utils.exceptions import AstropyDeprecationWarning
+
 astropy_console_conf.use_color = False
 
 
@@ -666,10 +666,10 @@ def run_blind_ctoi_sweep(
     
     if auto_vet:
         try:
-            from src.ctoi_vetter import load_previously_vetted_tics
+            from src.ctoi_vetter import _ensure_open_stdio, load_previously_vetted_tics
             from src.ctoi_vetter import main as run_vetter
         except ImportError:
-            from ctoi_vetter import load_previously_vetted_tics
+            from ctoi_vetter import _ensure_open_stdio, load_previously_vetted_tics
             from ctoi_vetter import main as run_vetter
 
         already_vetted = load_previously_vetted_tics()
@@ -682,11 +682,9 @@ def run_blind_ctoi_sweep(
         pending_tics = flagged_tics - already_vetted
         if pending_tics:
             logger.info("Auto-launching deep vetter for %d newly flagged candidate(s)...", len(pending_tics))
-            if sys.stdout is None or sys.stdout.closed:
-                sys.stdout = sys.__stdout__ if (sys.__stdout__ and not sys.__stdout__.closed) else open("CONOUT$", "w", encoding="utf-8", errors="replace")
-            if sys.stderr is None or sys.stderr.closed:
-                sys.stderr = sys.__stderr__ if (sys.__stderr__ and not sys.__stderr__.closed) else open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            _ensure_open_stdio()
             run_vetter([])
+
 
 
     return str(out_path)

@@ -41,6 +41,7 @@ from typing import Any
 
 from astropy.units import UnitsWarning
 from astropy.utils.console import conf as astropy_console_conf
+
 astropy_console_conf.use_color = False
 
 
@@ -102,6 +103,12 @@ MAX_TRANSIT_DUTY_CYCLE = 0.10  # Max duration / period before flagging rotationa
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+    
+try:
+    from src.lightcurve_scanner import _format_duration
+except ImportError:
+    from lightcurve_scanner import _format_duration
+
 DATA_DIR = ROOT / "data"
 GOLD_DIR = DATA_DIR / "gold"
 MAST_CACHE_DIR = DATA_DIR / "bronze" / "mast_cache"
@@ -1867,14 +1874,15 @@ def _ensure_open_stdio() -> None:
         sys.stdout = (
             sys.__stdout__
             if (sys.__stdout__ and not sys.__stdout__.closed)
-            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")
+            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
         )
     if sys.stderr is None or sys.stderr.closed:
         sys.stderr = (
             sys.__stderr__
             if (sys.__stderr__ and not sys.__stderr__.closed)
-            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")
+            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
         )
+
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1927,8 +1935,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
             elapsed = wall_time.time() - start
-            eta_str = f"{elapsed / (i - 1) * (len(targets) - i + 1):.0f}s" if i > 1 else "calculating..."
-            print(f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed:.0f}s, ETA {eta_str})", flush=True)
+            elapsed_str = _format_duration(elapsed).strip()
+            eta_str = (
+                _format_duration(elapsed / (i - 1) * (len(targets) - i + 1)).strip()
+                if i > 1
+                else "calculating..."
+            )
+            print(
+                f"[{i}/{len(targets)}] TIC {tgt.tic_id}  P={tgt.period:.5f} d  (elapsed {elapsed_str}, ETA {eta_str})",
+                flush=True,
+            )
+
 
             try:
                 prefetched = futures.pop(cur_idx).result() if use_prefetch else None
