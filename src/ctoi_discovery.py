@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import sys
 import random
 import socket
 import threading
@@ -11,6 +12,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import matplotlib
 from astropy.units import UnitsWarning
 from astropy.utils.exceptions import AstropyDeprecationWarning
+from astropy.utils.console import conf as astropy_console_conf
+astropy_console_conf.use_color = False
+
 
 matplotlib.use("Agg")
 from datetime import UTC, datetime
@@ -678,7 +682,12 @@ def run_blind_ctoi_sweep(
         pending_tics = flagged_tics - already_vetted
         if pending_tics:
             logger.info("Auto-launching deep vetter for %d newly flagged candidate(s)...", len(pending_tics))
+            if sys.stdout is None or sys.stdout.closed:
+                sys.stdout = sys.__stdout__ if (sys.__stdout__ and not sys.__stdout__.closed) else open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            if sys.stderr is None or sys.stderr.closed:
+                sys.stderr = sys.__stderr__ if (sys.__stderr__ and not sys.__stderr__.closed) else open("CONOUT$", "w", encoding="utf-8", errors="replace")
             run_vetter([])
+
 
     return str(out_path)
 

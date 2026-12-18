@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import warnings
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -106,7 +106,7 @@ def run_bls_on_lightcurve(
     if workers > 1 and len(coarse_grid) >= 25000:
         chunks = np.array_split(coarse_grid, workers)
         tasks = [(t, y, chunk, durations) for chunk in chunks]
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             chunk_results = list(pool.map(_bls_chunk_worker, tasks))
         coarse_power = np.concatenate(chunk_results)
     else:

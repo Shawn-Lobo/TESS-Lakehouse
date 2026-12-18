@@ -40,6 +40,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from astropy.units import UnitsWarning
+from astropy.utils.console import conf as astropy_console_conf
+astropy_console_conf.use_color = False
+
 
 _DOWNLOAD_LOCK = threading.Lock()
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
@@ -1859,7 +1862,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _ensure_open_stdio() -> None:
+    if sys.stdout is None or sys.stdout.closed:
+        sys.stdout = (
+            sys.__stdout__
+            if (sys.__stdout__ and not sys.__stdout__.closed)
+            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")
+        )
+    if sys.stderr is None or sys.stderr.closed:
+        sys.stderr = (
+            sys.__stderr__
+            if (sys.__stderr__ and not sys.__stderr__.closed)
+            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_open_stdio()
     args = parse_args(argv)
     try:
         targets = build_targets(args)
@@ -1928,15 +1947,18 @@ def main(argv: list[str] | None = None) -> int:
                     extras=tgt.extras,
                 )
             except (VettingError, OSError, ValueError, RuntimeError, RemoteServiceError) as exc:
+                _ensure_open_stdio()
                 print(f"  [error] TIC {tgt.tic_id}: {exc}", flush=True)
                 summary.append((tgt.tic_id, "ERROR"))
                 continue
+            _ensure_open_stdio()
             for name, chk in outcome.checks.items():
                 print(f"    {name:<18} {chk.status.upper():<6} {chk.detail}", flush=True)
             write_outputs(outcome, tgt.extras, gold_dir, make_plots=not args.no_plots)  # saved after every star
             print(f"  -> verdict: {outcome.verdict}", flush=True)
             summary.append((tgt.tic_id, outcome.verdict))
     
+    _ensure_open_stdio()
     n_pass = sum(1 for _, v in summary if v == "PASS")
     n_review = sum(1 for _, v in summary if v == "REVIEW")
     n_fail = sum(1 for _, v in summary if v == "FAIL")
