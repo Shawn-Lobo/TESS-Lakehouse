@@ -398,6 +398,7 @@ def run_blind_ctoi_sweep(
     gold_bucket: str | None = None,
     refresh_catalog: bool = False,
     skip_scanned: bool = True,
+    auto_vet: bool = False,
 ) -> str:
     """Batch-scan unalerted FFI TIC stars for novel Community TOI (CTOI) candidates."""
     snapshot_date = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -659,7 +660,28 @@ def run_blind_ctoi_sweep(
     )
 
     
+    if auto_vet:
+        try:
+            from src.ctoi_vetter import load_previously_vetted_tics
+            from src.ctoi_vetter import main as run_vetter
+        except ImportError:
+            from ctoi_vetter import load_previously_vetted_tics
+            from ctoi_vetter import main as run_vetter
+
+        already_vetted = load_previously_vetted_tics()
+        flagged_tics = {
+            int(tid)
+            for tid in pd.to_numeric(
+                out_df.loc[out_df["is_ctoi_candidate"], "tic_id"], errors="coerce"
+            ).dropna()
+        }
+        pending_tics = flagged_tics - already_vetted
+        if pending_tics:
+            logger.info("Auto-launching deep vetter for %d newly flagged candidate(s)...", len(pending_tics))
+            run_vetter([])
+
     return str(out_path)
+
 
 
 def main() -> None:
@@ -717,6 +739,12 @@ def main() -> None:
         action="store_true",
         help="Force a fresh MAST TIC catalog query instead of using local/S3 Bronze cache",
     )
+    parser.add_argument(
+        "--no-vet",
+        action="store_true",
+        help="Skip automatically running ctoi_vetter.py on newly flagged candidates",
+    )
+
     args = parser.parse_args()
 
     run_blind_ctoi_sweep(
@@ -729,6 +757,7 @@ def main() -> None:
         bronze_bucket=args.bronze_bucket,
         refresh_catalog=args.refresh_catalog,
         skip_scanned=not args.rescan_all,
+        auto_vet=not args.no_vet,
     )
 
 

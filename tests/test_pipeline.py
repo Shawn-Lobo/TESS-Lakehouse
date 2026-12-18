@@ -1748,3 +1748,54 @@ def test_difference_image_centroid_passes_on_target_and_fails_neb():
     assert chk_neb.status == "fail"
     assert info_neb["offset_px"] > 2.0
 
+
+def test_run_blind_ctoi_sweep_auto_vet_triggers_vetter_for_unvetted_candidates(tmp_path, monkeypatch):
+    import pandas as pd
+
+    import src.ctoi_discovery as discovery
+    import src.ctoi_vetter as vetter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
+
+    monkeypatch.setattr(
+        discovery,
+        "query_unalerted_nearby_tics",
+        lambda **kwargs: pd.DataFrame(
+            [{"tic_id": "999888777", "st_tmag": 13.1, "st_teff": 3500.0, "st_rad": 0.45, "sy_dist": 65.0}]
+        ),
+    )
+    monkeypatch.setattr(
+        discovery,
+        "scan_tic_lightcurve",
+        lambda **kwargs: {
+            "tic_id": "999888777",
+            "sectors_analyzed": 2,
+            "period_match_catalog": None,
+            "period_harmonic_multiple": None,
+            "bls_status": "ok",
+            "bls_period_days": 4.25,
+            "bls_t0": 3100.5,
+            "bls_duration_hours": 1.8,
+            "bls_depth_ppm": 2400.0,
+            "bls_sde": 11.2,
+            "bls_verified": True,
+        },
+    )
+    monkeypatch.setattr(discovery, "check_odd_even_transit_consistency", lambda **kwargs: 0.94)
+
+    vetter_calls: list[list[str]] = []
+    monkeypatch.setattr(vetter, "main", lambda argv=None: vetter_calls.append(list(argv or [])) or 0)
+    monkeypatch.setattr(vetter, "load_previously_vetted_tics", lambda gold_root=None: set())
+
+    # 1. auto_vet=True with unvetted candidate -> calls vetter.main([])
+    discovery.run_blind_ctoi_sweep(limit=1, skip_scanned=False, auto_vet=True)
+    assert vetter_calls == [[]]
+
+    # 2. Already vetted -> skips vetter.main
+    vetter_calls.clear()
+    monkeypatch.setattr(vetter, "load_previously_vetted_tics", lambda gold_root=None: {999888777})
+    discovery.run_blind_ctoi_sweep(limit=1, skip_scanned=False, auto_vet=True)
+    assert vetter_calls == []
+
+
