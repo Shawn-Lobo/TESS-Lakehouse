@@ -117,28 +117,6 @@ During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tma
 ![TIC 354032501 Sector 75 Trimmed Light Curve](docs/images/TIC354032501_sectors.png)
 
 
-
-### Automated Vetting Output (`src/ctoi_vetter.py`)
-```text
-[1/4] TIC 354032501  P=1.62508 d
-    duty_cycle         PASS   duty cycle 5.1% within Keplerian limit
-    transit_shape      PASS   U/box-shaped profile (ratio 1.11) and balanced epoch SNRs
-    odd_even           PASS   odd/even ratio 0.85 and no secondary eclipse (SNR -1.5)
-    epoch_consistency  PASS   6/6 clean windows show a dip
-    out_of_sample      PASS   sector 75: 6/6 predicted transits confirmed
-    centroid           PASS   centroid shift 0.08" <= 2.0" over 6 transits
-    exofop_ctoi        PASS   1 other public entr(ies) on this TIC, none at this period
-    contamination      PASS   neighbour flux ratio 0.209 within 2 px
-  -> verdict: PASS
-```
-
-### Diagnostic Verification Plots
-
-![TIC 354032501.02 Individual Transits & Automated Vetting Summary](docs/images/TIC354032501_transits.png)
-
-![TIC 354032501.02 Sector 75 Trimmed Light Curve](docs/images/TIC354032501_sectors.png)
-
-
 ## 📂 Repository Structure
 
 ```text
