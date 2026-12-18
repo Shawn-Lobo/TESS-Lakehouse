@@ -37,12 +37,29 @@ import sys
 import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import Any, Self
 
+import astropy.utils.console as astropy_console
 from astropy.units import UnitsWarning
-from astropy.utils.console import conf as astropy_console_conf
 
-astropy_console_conf.use_color = False
+astropy_console.conf.use_color = False
+
+
+class _NoOpProgressBar:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+astropy_console.ProgressBar = _NoOpProgressBar  # type: ignore[misc, assignment]
 
 
 _DOWNLOAD_LOCK = threading.Lock()
@@ -400,12 +417,15 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
         _, author, row = best[sector]
         try:
             with _DOWNLOAD_LOCK:
+                _ensure_open_stdio()
                 if author == "TESScut":
                     tpf = row.download(cutout_size=11, download_dir=str(MAST_CACHE_DIR))
                     lc = _tesscut_to_lc(tpf)
                 else:
                     lc = row.download(download_dir=str(MAST_CACHE_DIR))
+                _ensure_open_stdio()
         except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
+            _ensure_open_stdio()
             print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
             continue
 
@@ -415,6 +435,7 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
     if not sectors:
         raise VettingError(f"All sector downloads failed for TIC {tic_id}")
     return sectors
+
 
 
 
@@ -1871,18 +1892,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _ensure_open_stdio() -> None:
     if sys.stdout is None or sys.stdout.closed:
-        sys.stdout = (
-            sys.__stdout__
-            if (sys.__stdout__ and not sys.__stdout__.closed)
-            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
-        )
+        sys.stdout = open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
     if sys.stderr is None or sys.stderr.closed:
-        sys.stderr = (
-            sys.__stderr__
-            if (sys.__stderr__ and not sys.__stderr__.closed)
-            else open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
-        )
-
+        sys.stderr = open("CONOUT$" if os.name == "nt" else os.devnull, "w", encoding="utf-8", errors="replace")  # noqa: SIM115
 
 
 def main(argv: list[str] | None = None) -> int:
