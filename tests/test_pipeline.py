@@ -1715,3 +1715,36 @@ def test_reclassify_vetted_candidate_pass_and_fail(tmp_path, monkeypatch):
     assert int(funnel_df.loc[0, "vetted_review"]) == 0
 
 
+def test_difference_image_centroid_passes_on_target_and_fails_neb():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from src.ctoi_vetter import Ephemeris, check_difference_image_centroid
+
+    ephem = Ephemeris(period=1.627, t0=3352.416, duration=2.0 / 24.0, depth=0.006)
+    t = np.linspace(3340.0, 3364.0, 4000)
+    phase = ((t - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period
+    in_tr = np.abs(phase) <= 0.5 * ephem.duration
+
+    yy, xx = np.mgrid[0:11, 0:11]
+    rng = np.random.default_rng(42)
+    base = 500.0 * np.exp(-((xx - 5.0) ** 2 + (yy - 5.0) ** 2) / 1.5)
+    cube = base[None, :, :] + rng.normal(0, 2.0, size=(len(t), 11, 11))
+
+    # Case 1: Transit centered on target at (5.0, 5.0) -> PASS
+    cube_on = cube.copy()
+    cube_on[in_tr] -= 40.0 * np.exp(-((xx - 5.0) ** 2 + (yy - 5.0) ** 2) / 1.5)[None, :, :]
+    tpf_on = SimpleNamespace(time=SimpleNamespace(value=t), flux=SimpleNamespace(value=cube_on), wcs=None)
+    chk_on, info_on = check_difference_image_centroid(354032501, ephem, [], tpf_override=tpf_on)
+    assert chk_on.status == "pass"
+    assert info_on["offset_px"] < 0.25
+
+    # Case 2: NEB ~2.4 px south at (5.8, 2.9) -> FAIL
+    cube_neb = cube.copy()
+    cube_neb[in_tr] -= 80.0 * np.exp(-((xx - 5.8) ** 2 + (yy - 2.9) ** 2) / 1.5)[None, :, :]
+    tpf_neb = SimpleNamespace(time=SimpleNamespace(value=t), flux=SimpleNamespace(value=cube_neb), wcs=None)
+    chk_neb, info_neb = check_difference_image_centroid(354032501, ephem, [], tpf_override=tpf_neb)
+    assert chk_neb.status == "fail"
+    assert info_neb["offset_px"] > 2.0
+

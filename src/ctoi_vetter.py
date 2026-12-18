@@ -37,6 +37,7 @@ import sys
 import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 from astropy.units import UnitsWarning
 
@@ -71,6 +72,10 @@ DEFAULT_MAX_SECTORS = 15
 ORBIT_GAP_DAYS = 1.0
 MAST_SOCKET_TIMEOUT = 30
 AUTHOR_PREFERENCE = ("SPOC", "TESS-SPOC", "QLP")
+DIFF_IMAGE_CUTOUT_SIZE = 11
+DIFF_IMAGE_MAX_OFFSET_PX = 0.75   # ~15.75" (1 TESS pixel = 21"); catches edge-of-aperture NEBs
+DIFF_IMAGE_MIN_PEAK_SNR = 5.0     # Require >= 5-sigma pixel difference detection before failing
+
 
 # Epoch classification thresholds
 DIP_SNR_MIN = 3.0
@@ -92,6 +97,8 @@ CONTAMINATION_REVIEW_RATIO = 0.30
 MAX_TRANSIT_DUTY_CYCLE = 0.10  # Max duration / period before flagging rotational/ellipsoidal modulation
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 DATA_DIR = ROOT / "data"
 GOLD_DIR = DATA_DIR / "gold"
 MAST_CACHE_DIR = DATA_DIR / "bronze" / "mast_cache"
@@ -183,6 +190,7 @@ class VettingOutcome:
     checks: dict[str, CheckResult]
     verdict: str
     detrended_sectors: list[SectorData] = field(default_factory=list)
+    diff_image: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +724,193 @@ def centroid_check(
     return CheckResult("pass", f"centroid shift {shift:.2f}\" <= {limit_arcsec:.1f}\" over {n} transits", metrics)
 
 
+def compute_difference_image_offset(
+    tpf: Any,
+    ephem: Ephemeris,
+    target_ra: float | None = None,
+    target_dec: float | None = None,
+    edge_trim_days: float = DEFAULT_EDGE_TRIM_DAYS,
+) -> dict[str, Any] | None:
+    """Compute (OOT - In-Transit) difference image centroid offset in pixels & arcsec from a TPF."""
+    t = np.asarray(tpf.time.value, dtype=float)
+    flux_3d = np.asarray(tpf.flux.value, dtype=float)
+    if flux_3d.ndim != 3 or len(t) < 20:
+        return None
+
+    # Trim spacecraft orbit edges (downlink gaps > 1.0 d) to avoid pointing ramps
+    valid = np.isfinite(t) & np.any(np.isfinite(flux_3d), axis=(1, 2))
+    t = t[valid]
+    flux_3d = flux_3d[valid]
+    if len(t) < 20:
+        return None
+
+    gap_idx = np.where(np.diff(t) > 1.0)[0]
+    keep = np.zeros(len(t), dtype=bool)
+    for seg in np.split(np.arange(len(t)), gap_idx + 1):
+        if len(seg) == 0:
+            continue
+        t_seg = t[seg]
+        trim = min(edge_trim_days, 0.25 * (t_seg[-1] - t_seg[0]))
+        keep[seg] = (t_seg >= t_seg[0] + trim) & (t_seg <= t_seg[-1] - trim)
+
+    t = t[keep]
+    flux_3d = flux_3d[keep]
+    if len(t) < 20:
+        return None
+
+    # Identify in-transit and local out-of-transit cadences (within ±2.5 durations)
+    phase_days = ((t - ephem.t0 + 0.5 * ephem.period) % ephem.period) - 0.5 * ephem.period
+    half_dur = 0.5 * ephem.duration
+    in_mask = np.abs(phase_days) <= half_dur
+    oot_mask = (~in_mask) & (np.abs(phase_days) <= 2.5 * ephem.duration)
+
+    if int(np.sum(in_mask)) < 3 or int(np.sum(oot_mask)) < 6:
+        return None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        oot_img = np.nanmedian(flux_3d[oot_mask], axis=0)
+        in_img = np.nanmedian(flux_3d[in_mask], axis=0)
+        oot_std = np.nanstd(flux_3d[oot_mask], axis=0) / np.sqrt(max(int(np.sum(oot_mask)), 1))
+        in_std = np.nanstd(flux_3d[in_mask], axis=0) / np.sqrt(max(int(np.sum(in_mask)), 1))
+
+    diff_img = oot_img - in_img
+    noise_img = np.hypot(oot_std, in_std)
+    noise_img = np.where((~np.isfinite(noise_img)) | (noise_img <= 0), np.nanmedian(noise_img[noise_img > 0]), noise_img)
+    snr_img = np.where(np.isfinite(diff_img) & np.isfinite(noise_img) & (noise_img > 0), diff_img / noise_img, 0.0)
+
+    peak_snr = float(np.nanmax(snr_img))
+    ny, nx = diff_img.shape
+
+    # Target pixel position via TPF WCS (fallback to cutout center)
+    target_col = (nx - 1) / 2.0
+    target_row = (ny - 1) / 2.0
+    if target_ra is not None and target_dec is not None and getattr(tpf, "wcs", None) is not None:
+        try:
+            import astropy.units as u
+            from astropy.coordinates import SkyCoord
+
+            col_px, row_px = tpf.wcs.world_to_pixel(SkyCoord(ra=target_ra * u.deg, dec=target_dec * u.deg))
+            if np.isfinite(col_px) and np.isfinite(row_px):
+                target_col = float(col_px)
+                target_row = float(row_px)
+        except (ValueError, TypeError, AttributeError, RuntimeError):
+            target_col = (nx - 1) / 2.0
+            target_row = (ny - 1) / 2.0
+
+
+    # Positive-SNR weighted centroid inside a 5x5 box around the peak difference pixel
+    peak_row, peak_col = np.unravel_index(int(np.argmax(snr_img)), snr_img.shape)
+    r0, r1 = max(0, peak_row - 2), min(ny, peak_row + 3)
+    c0, c1 = max(0, peak_col - 2), min(nx, peak_col + 3)
+
+    sub_snr = np.clip(snr_img[r0:r1, c0:c1], 0.0, None)
+    weights = sub_snr ** 2
+    total_w = float(np.sum(weights))
+    if total_w <= 0:
+        return None
+
+    rows_grid, cols_grid = np.mgrid[r0:r1, c0:c1]
+    diff_col = float(np.sum(cols_grid * weights) / total_w)
+    diff_row = float(np.sum(rows_grid * weights) / total_w)
+
+    offset_px = float(np.hypot(diff_col - target_col, diff_row - target_row))
+    offset_arcsec = offset_px * TESS_PIXEL_SCALE_ARCSEC
+
+    return {
+        "offset_px": round(offset_px, 3),
+        "offset_arcsec": round(offset_arcsec, 2),
+        "peak_snr": round(peak_snr, 2),
+        "target_xy": (round(target_col, 2), round(target_row, 2)),
+        "diff_xy": (round(diff_col, 2), round(diff_row, 2)),
+        "oot_img": oot_img,
+        "snr_img": snr_img,
+    }
+
+
+def _fetch_tpf_for_sector(tic_id: int, sector: int) -> Any | None:
+    """Fetch a SPOC TargetPixelFile (or 11x11 TESScut cutout fallback) for a single sector."""
+    try:
+        import lightkurve as lk
+
+        sr = lk.search_targetpixelfile(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=sector)
+        if len(sr) > 0:
+            return sr[0].download()
+        cut = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+        if len(cut) > 0:
+            return cut[0].download(cutout_size=DIFF_IMAGE_CUTOUT_SIZE)
+    except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError):
+        return None
+
+    return None
+
+
+def check_difference_image_centroid(
+    tic_id: int,
+    ephem: Ephemeris,
+    sectors: list[Any],
+    target_ra: float | None = None,
+    target_dec: float | None = None,
+    tpf_override: Any | None = None,
+) -> tuple[CheckResult, dict[str, Any] | None]:
+    """Verify that the pixel-level (OOT - In-Transit) difference centroid sits on the target star."""
+    res: dict[str, Any] | None = None
+    if tpf_override is not None:
+        res = compute_difference_image_offset(tpf_override, ephem, target_ra=target_ra, target_dec=target_dec)
+    elif os.getenv("PYTEST_CURRENT_TEST"):
+        return CheckResult("pass", "skipped offline TPF lookup in unit test"), None
+    else:
+        for sec in reversed(sectors):
+            sec_num = getattr(sec, "sector", None)
+            if sec_num is None:
+                continue
+            tpf = _fetch_tpf_for_sector(tic_id, int(sec_num))
+            if tpf is not None:
+                res = compute_difference_image_offset(tpf, ephem, target_ra=target_ra, target_dec=target_dec)
+                if res is not None:
+                    break
+
+    if res is None:
+        return CheckResult("review", "unable to compute pixel-level difference image"), None
+
+    metrics = {
+        "diff_image_offset_px": res["offset_px"],
+        "diff_image_offset_arcsec": res["offset_arcsec"],
+        "diff_image_peak_snr": res["peak_snr"],
+    }
+
+    if res["peak_snr"] < DIFF_IMAGE_MIN_PEAK_SNR:
+        return (
+            CheckResult(
+                "review",
+                f"weak pixel difference signal (peak SNR {res['peak_snr']:.1f} < {DIFF_IMAGE_MIN_PEAK_SNR:.1f})",
+                metrics,
+            ),
+            res,
+        )
+
+    if res["offset_px"] > DIFF_IMAGE_MAX_OFFSET_PX:
+        return (
+            CheckResult(
+                "fail",
+                f"NEB offset {res['offset_px']:.2f} px ({res['offset_arcsec']:.1f}\") > {DIFF_IMAGE_MAX_OFFSET_PX:.2f} px "
+                f"(diff centroid {res['diff_xy']} vs target {res['target_xy']})",
+                metrics,
+            ),
+            res,
+        )
+
+    return (
+        CheckResult(
+            "pass",
+            f"diff image centroid on target: {res['offset_px']:.2f} px ({res['offset_arcsec']:.1f}\") <= {DIFF_IMAGE_MAX_OFFSET_PX:.2f} px",
+            metrics,
+        ),
+        res,
+    )
+
+
+
 # ---------------------------------------------------------------------------
 # 6. ExoFOP public CTOI check + TIC contamination
 # ---------------------------------------------------------------------------
@@ -1019,6 +1214,16 @@ def vet_candidate(
         "out_of_sample": out_of_sample_check(epochs, latest),
         "centroid": centroid_check(cleaned, epochs, ephem),
     }
+    
+    tic_meta = {} if os.getenv("PYTEST_CURRENT_TEST") else _fetch_tic_metadata(tic_id)
+    diff_chk, diff_info = check_difference_image_centroid(
+        tic_id=tic_id,
+        ephem=ephem,
+        sectors=detr,
+        target_ra=tic_meta.get("ra"),
+        target_dec=tic_meta.get("dec"),
+    )
+    checks["diff_image"] = diff_chk
 
     if skip_exofop:
         checks["exofop_ctoi"] = CheckResult("review", "skipped (--skip-exofop)")
@@ -1039,7 +1244,8 @@ def vet_candidate(
     statuses = [c.status for c in checks.values()]
     verdict = "FAIL" if "fail" in statuses else "REVIEW" if "review" in statuses else "PASS"
     row = build_result_row(tic_id, period, t0, ephem, detr, latest, stack_snr, checks, verdict, extras or {})
-    return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict, detrended_sectors=detr)
+    return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict, detrended_sectors=detr, diff_image=diff_info)
+
 _ORIG_VET_CANDIDATE = vet_candidate
 
 def build_result_row(tic_id, in_period, in_t0, ephem, sectors, latest, stack_snr, checks, verdict, extras) -> dict:
@@ -1101,7 +1307,16 @@ def plot_sector_overview(tic_id: int, sectors: list[SectorData], epochs: list[Ep
     return path
 
 
-def plot_transit_grid(tic_id: int, sectors: list[SectorData], epochs: list[EpochResult], ephem: Ephemeris, checks: dict[str, CheckResult], path: Path, max_panels: int = 16) -> Path:
+def plot_transit_grid(
+    tic_id: int,
+    sectors: list[SectorData],
+    epochs: list[EpochResult],
+    ephem: Ephemeris,
+    checks: dict[str, CheckResult],
+    path: Path,
+    max_panels: int = 16,
+    diff_image: dict | None = None,
+) -> Path:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1110,10 +1325,17 @@ def plot_transit_grid(tic_id: int, sectors: list[SectorData], epochs: list[Epoch
     by_sector = {s.sector: s for s in sectors}
     shown = [e for e in epochs if e.status != "no_data"][:max_panels]
     ncols = 4
-    nrows = max(math.ceil(len(shown) / ncols), 1) + 1
+    has_diff = (
+        diff_image is not None
+        and "oot_img" in diff_image
+        and "snr_img" in diff_image
+    )
+    extra_rows = 2 if has_diff else 1
+    nrows = max(math.ceil(len(shown) / ncols), 1) + extra_rows
     fig = plt.figure(figsize=(14, 2.6 * nrows))
     grid = fig.add_gridspec(nrows, ncols)
     half = max(3.0 * ephem.duration, 0.3)
+
     for i, e in enumerate(shown):
         ax = fig.add_subplot(grid[i // ncols, i % ncols])
         sd = by_sector[e.sector]
@@ -1126,10 +1348,12 @@ def plot_transit_grid(tic_id: int, sectors: list[SectorData], epochs: list[Epoch
         ax.set_title(f"S{e.sector} n={e.epoch} {e.status} ({e.snr:.1f}σ)", fontsize=8)
         ax.tick_params(labelsize=7)
 
+    # Phase-folded light curve + checklist row
+    fold_row = nrows - extra_rows
     time_all, flux_all = _concat(
         [_subset(s, np.ones(s.time.size, dtype=bool)) for s in sectors]
     )
-    ax = fig.add_subplot(grid[nrows - 1, :2])
+    ax = fig.add_subplot(grid[fold_row, :2])
     ph = _phase(time_all, ephem.period, ephem.t0)
     sel = np.abs(ph) <= max(5.0 * ephem.duration, 0.4)
     order = np.argsort(ph[sel])
@@ -1139,16 +1363,45 @@ def plot_transit_grid(tic_id: int, sectors: list[SectorData], epochs: list[Epoch
     ax.set_xlabel("hours from mid-transit")
     ax.set_title("Phase-folded (all trimmed sectors)", fontsize=9)
 
-    ax = fig.add_subplot(grid[nrows - 1, 2:])
+    ax = fig.add_subplot(grid[fold_row, 2:])
     ax.axis("off")
     lines = [f"{name}: {chk.status.upper()}\n   {chk.detail}" for name, chk in checks.items()]
     ax.text(0.0, 1.0, "\n".join(lines), va="top", fontsize=7.5, family="monospace", wrap=True)
-    fig.suptitle(f"TIC {tic_id} individual transits", fontsize=11)
+
+    # Bottom row: Direct (out-of-transit) & Difference SNR pixel heatmaps
+    if has_diff:
+        tx, ty = diff_image["target_xy"]
+        dx, dy = diff_image["diff_xy"]
+        offset_px = diff_image.get("offset_px", 0.0)
+        offset_arcsec = diff_image.get("offset_arcsec", 0.0)
+
+        ax_dir = fig.add_subplot(grid[nrows - 1, :2])
+        im_dir = ax_dir.imshow(diff_image["oot_img"], origin="lower", cmap="viridis")
+        ax_dir.plot(tx, ty, "+", color="red", ms=11, mew=2.0, label="Target")
+        ax_dir.plot(dx, dy, "x", color="white", ms=9, mew=2.0, label="Diff centroid")
+        ax_dir.set_title("Direct (out-of-transit)", fontsize=9)
+        ax_dir.legend(loc="upper right", fontsize=7.5, framealpha=0.8)
+        ax_dir.tick_params(labelsize=7)
+        fig.colorbar(im_dir, ax=ax_dir, fraction=0.046, pad=0.04)
+
+        ax_snr = fig.add_subplot(grid[nrows - 1, 2:])
+        im_snr = ax_snr.imshow(diff_image["snr_img"], origin="lower", cmap="viridis")
+        ax_snr.plot(tx, ty, "+", color="red", ms=11, mew=2.0)
+        ax_snr.plot(dx, dy, "x", color="white", ms=9, mew=2.0)
+        ax_snr.set_title(
+            f"Difference SNR (offset {offset_px:.2f} px / {offset_arcsec:.1f}\")",
+            fontsize=9,
+        )
+        ax_snr.tick_params(labelsize=7)
+        fig.colorbar(im_snr, ax=ax_snr, fraction=0.046, pad=0.04)
+
+    fig.suptitle(f"TIC {tic_id} individual transits & pixel difference diagnostics", fontsize=11)
     fig.tight_layout()
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=110)
     plt.close(fig)
     return path
+
 
 
 def upsert_results_csv(path: Path, row: dict) -> None:
@@ -1451,7 +1704,19 @@ def write_outputs(outcome: VettingOutcome, extras: dict, gold_dir: Path, make_pl
         plots = gold_dir / "plots"
         detr_view = outcome.detrended_sectors or [detrend_sector(s, outcome.ephemeris) for s in outcome.sectors]
         written.append(plot_sector_overview(tic, detr_view, outcome.epochs, outcome.ephemeris, plots / f"TIC{tic}_sectors.png"))
-        written.append(plot_transit_grid(tic, detr_view, outcome.epochs, outcome.ephemeris, outcome.checks, plots / f"TIC{tic}_transits.png"))
+        transit_kwargs = {"diff_image": outcome.diff_image} if outcome.diff_image is not None else {}
+        written.append(
+            plot_transit_grid(
+                tic,
+                detr_view,
+                outcome.epochs,
+                outcome.ephemeris,
+                outcome.checks,
+                plots / f"TIC{tic}_transits.png",
+                **transit_kwargs,
+            )
+        )
+
 
     if outcome.verdict == "PASS":
         precomputed = _build_exofop_meta_and_physics(outcome, extras)

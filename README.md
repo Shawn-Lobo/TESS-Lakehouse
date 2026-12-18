@@ -77,7 +77,7 @@ flowchart LR
 * **Multi-Core Coarse-to-Fine BLS Transit Verification (`src/lightcurve_scanner.py`):** Downloads real TESS photometry from MAST via `lightkurve`, stitches and detrends multi-sector light curves, and runs a hardware-agnostic `ProcessPoolExecutor` (`min(60, os.cpu_count() or 1)`) **two-stage coarse-to-fine Box Least Squares (BLS)** periodogram—delivering a **~34× speedup** on multi-year sector gaps while recovering true orbital periods (such as resolving the ~39.90-day true period of duo-transit candidate **TOI 4353.01 / TIC 176797879** at `SDE = 22.53`).
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
 * **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), and saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`.
-* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (SPOC -> TESS-SPOC -> QLP, with a background-subtracted, PCA-detrended TESScut FFI cutout fallback and custom image-moment centroid extraction for faint FFI-only stars) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring `mom_centr1/2` centroid shifts (`<= 2.0"`), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs, ready-to-submit ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`), and ExoFOP bulk-upload CSVs (`TIC<id>_0X_ctoi.csv`) for every `PASS` candidate.
+* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (SPOC -> TESS-SPOC -> QLP, with a background-subtracted, PCA-detrended TESScut FFI cutout fallback and custom image-moment centroid extraction for faint FFI-only stars) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring both in-aperture `mom_centr1/2` shifts (`<= 2.0"`) and full-cutout `(Out-of-Transit - In-Transit)` pixel-level difference-image centroids (`<= 0.75 px` / `~15.75"`, catching edge-of-aperture Nearby Eclipsing Binaries), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs (including Direct & Difference SNR heatmaps), ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`), and ExoFOP bulk-upload CSVs (`TIC<id>_0X_ctoi.csv`) for every `PASS` candidate.
 * **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_tracker.csv` and `data/CTOI_TRACKER.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts—and automatically generating both the Markdown dossier and ExoFOP `TIC<id>_0X_ctoi.csv` bulk-upload file whenever a `REVIEW` candidate is manually promoted to `PASS`.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
@@ -88,13 +88,34 @@ flowchart LR
 
 ---
 
-## 🔭 Discovery Case Study: Circumprimary Hot Neptune Candidate `TIC 354032501.02`
+## 🔭 Vetting Case Study: Catching an Edge-of-Aperture Nearby Eclipsing Binary (`TIC 354032501`)
 
-During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`), **TESS-Lakehouse** automatically flagged, vetted, and passed an unalerted short-period planet candidate orbiting the nearby M-dwarf **TIC 354032501** (`Tmag = 12.53`, `Teff = 3627 K`, `R* = 0.54 R_Sun`, `d = 97.1 pc` / `316.6 ly`):
+During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`), **TESS-Lakehouse** flagged a high-SNR (`23.08`), 6-transit periodic signal (`P = 1.627028 d`, `Depth = 5908.6 ppm`) on the M-dwarf **TIC 354032501** (`Tmag = 12.53`, `Teff = 3627 K`, `d = 97.1 pc`) that initially passed every 1D light-curve and in-aperture `mom_centr1/2` check (`0.08"` shift):
 
-* **Independent Multi-Planet Companion Discovery (`TIC 354032501.02`):** ExoFOP-TESS previously logged a single-transit outer event (`TIC 354032501.01`, `Epoch = 2460340.5425 BJD`, `Period = N/A`). Our pipeline independently detected and verified a repeating **1.627028-day** inner companion (**`TIC 354032501.02`**, `Rp ≈ 4.22 R_Earth` raw / `~4.54 R_Earth` deblended, `Depth = 5908.6 ± 256.0 ppm`, `Dur = 2.0 ± 0.087 hr`, `T0 = 2460352.415907 BJD_TDB`, `Teq ≈ 795 K`) separated by ~11.6 hours in phase from the outer single-transit event.
-* **Gaia DR3 Astrometry & Wide-Binary Context:** Cross-matching with Gaia DR3 confirms the primary host (`Gaia DR3 838969741847017472`) is an astrometrically clean single star (**`RUWE = 1.064`**) in a co-moving **`~732 AU` wide M-dwarf binary** with **`Gaia DR3 838969810566494336`** (`sep = 7.54"`, `parallax = 10.150` vs. `10.160 mas`, `RV = -78.03` vs. `-78.10 km/s`, `ΔG = +1.91 mag`). Sub-arcsecond detector centroid stability (**`0.08"`** shift) confirms the transit occurs on the primary star rather than the wide companion.
-* **Submission-Ready Artifacts:** Automatically generated an ExoFOP-TESS Markdown submission dossier (`data/gold/ingest_date=2026-12-18/ctoi_dossier_TIC354032501.md`), a bulk-upload CSV (`data/gold/ingest_date=2026-12-18/TIC354032501_02_ctoi.csv`), and diagnostic plots.
+* **Why Standard In-Aperture Centroids Missed It:** `SPOC` `mom_centr1/2` tracks the center of light only inside the small target photometric aperture, missing deep eclipses from faint neighbors sitting just outside the aperture edge whose PSF wings spill into the target pixels.
+* **Pixel-Level Difference-Image Catch (`diff_image: FAIL`):** Adding full-cutout `(Out-of-Transit - In-Transit)` pixel difference imaging (`check_difference_image_centroid`) immediately localized the dimming (`SNR ≈ 50` peak) to an unresolved southern neighbor **`~2.4 px` (`~50"`) away** from TIC 354032501, automatically reclassifying the candidate from `PASS` to `FAIL` (`NEB`) before submission.
+
+### Automated Vetting Output (`src/ctoi_vetter.py`)
+```text
+[1/1] TIC 354032501  P=1.62508 d
+    duty_cycle         PASS   duty cycle 5.1% within Keplerian limit
+    transit_shape      PASS   U/box-shaped profile (ratio 1.11) and balanced epoch SNRs
+    odd_even           PASS   odd/even ratio 0.85 and no secondary eclipse (SNR -1.5)
+    epoch_consistency  PASS   6/6 clean windows show a dip
+    out_of_sample      PASS   sector 75: 6/6 predicted transits confirmed
+    centroid           PASS   centroid shift 0.08" <= 2.0" over 6 transits
+    diff_image         FAIL   NEB offset 2.41 px (50.6") > 0.75 px (diff centroid (5.8, 2.9) vs target (5.1, 5.3))
+    exofop_ctoi        PASS   1 other public entr(ies) on this TIC, none at this period
+    contamination      PASS   neighbour flux ratio 0.209 within 2 px
+  -> verdict: FAIL
+```
+
+### Diagnostic Verification Plots (Including Pixel Difference SNR)
+
+![TIC 354032501 Individual Transits, Difference Image & Automated Vetting Summary](docs/images/TIC354032501_transits.png)
+
+![TIC 354032501 Sector 75 Trimmed Light Curve](docs/images/TIC354032501_sectors.png)
+
 
 
 ### Automated Vetting Output (`src/ctoi_vetter.py`)
