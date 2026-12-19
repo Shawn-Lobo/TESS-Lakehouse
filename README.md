@@ -112,6 +112,8 @@ During a blind CTOI discovery and deep-vetting sweep over faint M/K dwarfs (`Tma
 
 ### Diagnostic Verification Plots (Including Pixel Difference SNR)
 
+![TIC 354032501 Direct vs. Difference SNR Heatmap Showing Southern NEB Offset](docs/images/TIC354032501_diff_image.png)
+
 ![TIC 354032501 Individual Transits, Difference Image & Automated Vetting Summary](docs/images/TIC354032501_transits.png)
 
 ![TIC 354032501 Sector 75 Trimmed Light Curve](docs/images/TIC354032501_sectors.png)
