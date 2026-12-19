@@ -18,7 +18,7 @@ provider "aws" {
 }
 
 variable "aws_region" {
-  description = "Primary AWS region for S3, Glue, and Athena (Dubai / me-central-1)"
+  description = "Primary AWS region for S3, Glue, Athena, and Lambda (Dubai / me-central-1)"
   type        = string
   default     = "me-central-1"
 }
@@ -27,6 +27,18 @@ variable "project_name" {
   description = "Project prefix for resource naming"
   type        = string
   default     = "tess-lakehouse"
+}
+
+variable "enable_lambda_etl" {
+  description = "Enable containerized Lambda function & EventBridge trigger after pushing image to ECR"
+  type        = bool
+  default     = false
+}
+
+variable "lambda_image_tag" {
+  description = "Docker image tag in ECR for the weekly ETL Lambda container"
+  type        = string
+  default     = "latest"
 }
 
 resource "random_id" "suffix" {
@@ -159,6 +171,10 @@ resource "aws_glue_crawler" "silver_crawler" {
     path = "s3://${aws_s3_bucket.medallion["silver"].bucket}/tess_candidates/"
   }
 
+  s3_target {
+    path = "s3://${aws_s3_bucket.medallion["silver"].bucket}/tess_hz_vetted/"
+  }
+
   schema_change_policy {
     delete_behavior = "LOG"
     update_behavior = "UPDATE_IN_DATABASE"
@@ -185,6 +201,126 @@ resource "aws_athena_workgroup" "analytics" {
   tags = local.common_tags
 }
 
+# 4. Serverless Weekly ETL: Amazon ECR + Containerized AWS Lambda + EventBridge
+resource "aws_ecr_repository" "etl_lambda" {
+  name                 = "${var.project_name}-etl"
+  image_tag_mutability = "MUTABLE"
+
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_ecr_lifecycle_policy" "etl_lambda_cleanup" {
+  repository = aws_ecr_repository.etl_lambda.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep only the 3 most recent container images (FinOps)"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 3
+      }
+      action = {
+        type = "expire"
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role" "lambda_etl_role" {
+  name = "${var.project_name}-lambda-etl-role-${random_id.suffix.hex}"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action = "sts:AssumeRole"
+      Effect = "Allow"
+      Principal = {
+        Service = "lambda.amazonaws.com"
+      }
+    }]
+  })
+
+  tags = local.common_tags
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_basic_execution" {
+  role       = aws_iam_role.lambda_etl_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "lambda_medallion_rw" {
+  name = "least-privilege-bronze-silver-rw"
+  role = aws_iam_role.lambda_etl_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:ListBucket"
+      ]
+      Resource = [
+        aws_s3_bucket.medallion["bronze"].arn,
+        "${aws_s3_bucket.medallion["bronze"].arn}/*",
+        aws_s3_bucket.medallion["silver"].arn,
+        "${aws_s3_bucket.medallion["silver"].arn}/*"
+      ]
+    }]
+  })
+}
+
+resource "aws_lambda_function" "weekly_etl" {
+  count         = var.enable_lambda_etl ? 1 : 0
+  function_name = "${var.project_name}-weekly-etl"
+  role          = aws_iam_role.lambda_etl_role.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.etl_lambda.repository_url}:${var.lambda_image_tag}"
+  timeout       = 300
+  memory_size   = 1024
+
+  environment {
+    variables = {
+      BRONZE_BUCKET_NAME = aws_s3_bucket.medallion["bronze"].bucket
+      SILVER_BUCKET_NAME = aws_s3_bucket.medallion["silver"].bucket
+    }
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_cloudwatch_event_rule" "weekly_friday_etl" {
+  count               = var.enable_lambda_etl ? 1 : 0
+  name                = "${var.project_name}-weekly-friday-etl"
+  description         = "Trigger weekly NASA TAP ingestion & Silver Parquet ETL Fridays at 06:00 UTC"
+  schedule_expression = "cron(0 6 ? * FRI *)"
+  tags                = local.common_tags
+}
+
+resource "aws_cloudwatch_event_target" "weekly_etl_lambda" {
+  count     = var.enable_lambda_etl ? 1 : 0
+  rule      = aws_cloudwatch_event_rule.weekly_friday_etl[0].name
+  target_id = "WeeklyETLLambda"
+  arn       = aws_lambda_function.weekly_etl[0].arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge" {
+  count         = var.enable_lambda_etl ? 1 : 0
+  statement_id  = "AllowExecutionFromEventBridge"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.weekly_etl[0].function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.weekly_friday_etl[0].arn
+}
+
 # Outputs for CLI / GitHub Actions integration
 output "bronze_bucket" {
   value = aws_s3_bucket.medallion["bronze"].bucket
@@ -200,4 +336,8 @@ output "gold_bucket" {
 
 output "athena_workgroup" {
   value = aws_athena_workgroup.analytics.name
+}
+
+output "ecr_repository_url" {
+  value = aws_ecr_repository.etl_lambda.repository_url
 }

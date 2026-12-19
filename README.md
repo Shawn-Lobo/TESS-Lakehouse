@@ -21,22 +21,22 @@ Designed around **AWS Well-Architected** principles—**Operational Excellence**
 flowchart LR
     subgraph External["External Data Sources"]
         NASA["NASA Exoplanet Archive<br/>(TAP API - Weekly Thursday Updates)"]
-        MAST["MAST TESS Archive<br/>(SPOC / TESS-SPOC / QLP FITS)"]
+        MAST["MAST TESS Archive<br/>(SPOC / TESS-SPOC / QLP / TESScut)"]
         EXOFOP["ExoFOP-TESS<br/>(Public CTOI & TIC Crowding)"]
     end
 
     subgraph Orchestration["Scheduling & Compute"]
-        GHA["GitHub Actions / Compute Entrypoints<br/>(Weekly Friday 06:00 UTC)"]
+        GHA["GitHub Actions / Batch Entrypoints<br/>(Weekly Friday 06:00 UTC)"]
         ING["Python Ingestion Worker<br/>(src/ingest_nasa.py)"]
         ETL["Python ETL & Physics Engine<br/>(src/transform_parquet.py)"]
         BLS["Multi-Core BLS Transit Scanner<br/>(src/lightcurve_scanner.py)"]
         DISC["Blind CTOI Discovery Sweep<br/>(src/ctoi_discovery.py)"]
-        VET["Automated Deep CTOI Vetter<br/>(src/ctoi_vetter.py)"]
+        VET["3-Stage Early-Exit CTOI Vetter<br/>(src/ctoi_vetter.py)"]
         LIFE["Lifetime & Funnel Trackers<br/>(lifetime_tracker / ctoi_tracker)"]
     end
 
     subgraph DataLake["S3 Medallion Data Lake (me-central-1)"]
-        B[("S3 Bronze<br/>Raw Hive CSVs + TIC & MAST Cache")]
+        B[("S3 Bronze<br/>Raw Hive CSVs + TIC Pool Cache")]
         S[("S3 Silver<br/>Snappy Parquet + HZ BLS Vetted")]
         G[("S3 Gold & Repo Catalog<br/>AI Briefs, CTOI Dossiers & Funnel Ledgers")]
     end
@@ -56,10 +56,11 @@ flowchart LR
     S --> BLS
     MAST -->|2-Min & FFI Flux| BLS
     MAST -->|~80k FFI M/K Dwarfs| DISC
+    DISC <-->|TIC Pool Cache| B
     DISC -->|Flagged CTOIs| VET
-    MAST -->|All Available Sectors| VET
+    MAST -->|Parallel Sectors & TPFs| VET
     EXOFOP -->|Claim & Dilution Checks| VET
-    VET -->|Dossiers & Vetted CSVs| G
+    VET -->|Dossiers, CSVs & Plots| G
     VET --> LIFE
     BLS -->|BLS-Enriched Parquet| S
     BLS -->|hz_vetted_candidates.csv| G
@@ -67,7 +68,9 @@ flowchart LR
     GLUE --> ATH
     ATH --> G
     S --> BED
+    BED <-->|NL-to-SQL| ATH
     BED -->|Markdown Brief| G
+
 ```
 
 ---
@@ -77,7 +80,7 @@ flowchart LR
 * **Multi-Core Coarse-to-Fine BLS Transit Verification (`src/lightcurve_scanner.py`):** Downloads real TESS photometry from MAST via `lightkurve`, stitches and detrends multi-sector light curves, and runs a hardware-agnostic `ProcessPoolExecutor` (`min(60, os.cpu_count() or 1)`) **two-stage coarse-to-fine Box Least Squares (BLS)** periodogram—delivering a **~34× speedup** on multi-year sector gaps while recovering true orbital periods (such as resolving the ~39.90-day true period of duo-transit candidate **TOI 4353.01 / TIC 176797879** at `SDE = 22.53`).
 * **Integer-Harmonic Period Matching:** Automatically detects both direct 1:1 catalog orbital period matches and integer sub-harmonics (`1×` to `20×` multiples within 5% tolerance), preventing multi-year duo-transits and multi-planet harmonics from being misclassified as period mismatches.
 * **Resumable Blind CTOI Discovery Engine (`src/ctoi_discovery.py`):** Queries ~80,000 unalerted faint M/K dwarfs (`Tmag 12.5–14.5`, `d <= 100 pc`, `Teff <= 3900 K`) in the MAST TESS Input Catalog (cached locally and in S3 Bronze as Snappy Parquet for sub-second startup), supports batch queuing across runs, runs multi-core BLS transit searches, filters out diluted eclipsing binaries via `2×P` odd-vs.-even transit depth ratios (`>= 0.70`) and planetary depth bounds (`100–10,000 ppm`), saves phase-folded PNG verification plots alongside `ctoi_discoveries.csv`, and automatically invokes `ctoi_vetter.py` on newly flagged candidates (pass `--no-vet` for discovery-only runs).
-* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets across up to 15 official sectors (SPOC -> TESS-SPOC -> QLP, with a background-subtracted, PCA-detrended TESScut FFI cutout fallback and custom image-moment centroid extraction for faint FFI-only stars) before ExoFOP submission—trimming `1.5 d` off orbit boundaries and masking high-jitter chunks to reject momentum-dump ramps (`~13.7 d` / `~27.4 d`), enforcing a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, checking individual un-folded epoch consistency (`t0 + n * P`) and held-out latest-sector recovery, measuring both in-aperture `mom_centr1/2` shifts (`<= 2.0"`) and full-cutout `(Out-of-Transit - In-Transit)` pixel-level difference-image centroids (`<= 0.75 px` / `~15.75"`, catching edge-of-aperture Nearby Eclipsing Binaries), verifying unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generating diagnostic PNGs (including Direct & Difference SNR heatmaps), ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`), and ExoFOP bulk-upload CSVs (`TIC<id>_0X_ctoi.csv`) for every `PASS` candidate.
+* **Automated Deep CTOI Candidate Vetter (`src/ctoi_vetter.py`):** Vets flagged `is_ctoi_candidate == True` targets through a **3-stage early-exit vetting funnel** (Stage 1: zero-network ExoFOP registry pre-check -> Stage 2: fast 1D photometry, shape, odd/even, out-of-sample & aperture centroid checks -> Stage 3: heavy 3D pixel difference imaging & TIC dilution checks only for surviving candidates, cutting false-positive runtime by >80%) with parallel 4-worker multi-sector downloads (up to 15 sectors across SPOC, TESS-SPOC, QLP, or a background-subtracted, PCA-detrended TESScut FFI cutout fallback) and 20-second MAST network timeouts. Trims `1.5 d` off orbit boundaries, masks high-jitter chunks and stellar flares, requires two-sided local baselines around every transit window (`evaluate_epochs`) to reject gap-clipped artifacts, enforces a Keplerian transit duty-cycle guardrail (`<= 10%` and `<= 1.5×` equatorial limit) to reject starspot rotation, measures both in-aperture `mom_centr1/2` shifts (`<= 2.0"`) and full-cutout `(Out-of-Transit - In-Transit)` pixel-level difference-image centroids (`<= 0.75 px` / `~15.75"`, catching edge-of-aperture Nearby Eclipsing Binaries), verifies unclaimed periods on ExoFOP-TESS and TIC neighbor dilution within `42"`, and generates diagnostic PNGs (including Direct & Difference SNR heatmaps), ExoFOP Markdown dossiers (`BTJD -> BJD_TDB`), and ExoFOP bulk-upload CSVs (`TIC<id>_0X_ctoi.csv`) for every `PASS` candidate.
 * **Global CTOI Discovery & Vetting Funnel Ledger (`src/ctoi_tracker.py`):** Aggregates and deduplicates all `data/gold/ingest_date=*/ctoi_discoveries.csv` and `ctoi_vetted_results.csv` runs by `tic_id` into `data/ctoi_tracker.csv` and `data/CTOI_TRACKER.md`, tracking cumulative scanned stars, flagged CTOIs, and `PASS` / `REVIEW` / `FAIL` verdicts—and automatically generating both the Markdown dossier and ExoFOP `TIC<id>_0X_ctoi.csv` bulk-upload file whenever a `REVIEW` candidate is manually promoted to `PASS`.
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.

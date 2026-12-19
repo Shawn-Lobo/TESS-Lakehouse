@@ -1,0 +1,14 @@
+FROM public.ecr.aws/lambda/python:3.11
+
+# Install only slim serverless ETL dependencies (exclude heavy lightkurve/astropy/matplotlib)
+RUN pip install --no-cache-dir \
+    "pandas==2.2.2" \
+    "pyarrow==16.1.0" \
+    "requests==2.32.3" \
+    "boto3==1.34.131" \
+    "python-dotenv>=1.0.0"
+
+# Copy ETL modules into the Lambda task root
+COPY src/__init__.py src/storage.py src/ingest_nasa.py src/transform_parquet.py src/lifetime_tracker.py src/lambda_handler.py ${LAMBDA_TASK_ROOT}/src/
+
+CMD ["src.lambda_handler.lambda_handler"]
