@@ -1,14 +1,14 @@
 # TESS-Lakehouse Global CTOI Discovery & Vetting Funnel
 
-_Last updated: 2026-12-19 05:52 UTC (deduplicated by `tic_id` across all `data/gold/ingest_date=*` runs)._
+_Last updated: 2026-12-19 08:01 UTC (deduplicated by `tic_id` across all `data/gold/ingest_date=*` runs)._
 
 | Funnel Stage | Unique TIC Stars | Share |
 |---|---:|---:|
-| **0. Cached MAST TIC Target Pool** (`d <= 100 pc`, M/K dwarfs) | 80,850 | 78,850 remaining |
-| **1. Blind Sweep Scanned** (`ctoi_discovery.py`) | 2,000 | 2.47% of pool |
-| **2. Flagged CTOI Candidates** (`is_ctoi_candidate == True`) | 413 | 20.6% of scanned |
-| **3. Deep-Vetted Total** (`ctoi_vetter.py`) | 413 | — |
+| **0. Cached MAST TIC Target Pool** (`d <= 100 pc`, M/K dwarfs) | 80,850 | 78,650 remaining |
+| **1. Blind Sweep Scanned** (`ctoi_discovery.py`) | 2,200 | 2.72% of pool |
+| **2. Flagged CTOI Candidates** (`is_ctoi_candidate == True`) | 456 | 20.7% of scanned |
+| **3. Deep-Vetted Total** (`ctoi_vetter.py`) | 456 | — |
 | &nbsp;&nbsp;&nbsp;• **PASS** (ExoFOP Dossier Ready) | 0 | 0.0% of vetted |
 | &nbsp;&nbsp;&nbsp;• **REVIEW** (Needs Manual Inspection) | 0 | — |
-| &nbsp;&nbsp;&nbsp;• **FAIL** (Rejected False Positive) | 413 | — |
+| &nbsp;&nbsp;&nbsp;• **FAIL** (Rejected False Positive) | 456 | — |
 | **4. Pending Deep Vetting** | 0 | — |

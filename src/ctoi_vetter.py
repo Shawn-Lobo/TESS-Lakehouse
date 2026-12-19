@@ -36,10 +36,23 @@ import ssl
 import sys
 import warnings
 
+import requests
 from astroquery.mast import Catalogs, Observations
 
 Observations.TIMEOUT = 20  # seconds; prevents indefinite hangs on MAST/TESScut
 Catalogs.TIMEOUT = 20     # seconds; prevents indefinite hangs on MAST TIC catalog queries
+
+_ORIG_SESSION_SEND = requests.Session.send
+
+
+def _timed_session_send(self: requests.Session, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = 20
+    return _ORIG_SESSION_SEND(self, request, **kwargs)
+
+
+requests.Session.send = _timed_session_send  # type: ignore[method-assign]
+
 
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -421,17 +434,21 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
     def _download_one(sector: int) -> SectorData | None:
         _, author, row = best[sector]
         try:
+            _ensure_open_stdio()
             if author == "TESScut":
                 tpf = row.download(cutout_size=11, download_dir=str(MAST_CACHE_DIR))
                 lc = _tesscut_to_lc(tpf)
             else:
                 lc = row.download(download_dir=str(MAST_CACHE_DIR))
+            _ensure_open_stdio()
         except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
+            _ensure_open_stdio()
             print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
             return None
 
         sd = _lc_to_sector_data(lc, sector, author)
         return sd if sd.time.size >= 50 else None
+
 
     _ensure_open_stdio()
     with ThreadPoolExecutor(max_workers=4) as sec_pool:
@@ -638,6 +655,7 @@ def refine_ephemeris(time, flux, ephem: Ephemeris, n_period: int = 41, n_t0: int
 # ---------------------------------------------------------------------------
 # 3. Individual epoch consistency
 # ---------------------------------------------------------------------------
+
 def evaluate_epochs(sectors: list[SectorData], ephem: Ephemeris) -> list[EpochResult]:
     """Evaluate every predicted transit window t0 + n * P that falls inside observed data."""
     results: list[EpochResult] = []
@@ -653,7 +671,14 @@ def evaluate_epochs(sectors: list[SectorData], ephem: Ephemeris) -> list[EpochRe
             tc = ephem.t0 + n * ephem.period
             intr, base = _window_masks(sd.time, tc, ephem.duration)
             n_in, n_base = int(intr.sum()), int(base.sum())
-            if n_in < MIN_TRANSIT_COVERAGE * n_expected or n_base < max(n_expected, 10):
+            n_base_pre = int((base & (sd.time < tc)).sum())
+            n_base_post = int((base & (sd.time > tc)).sum())
+            if (
+                n_in < MIN_TRANSIT_COVERAGE * n_expected
+                or n_base < max(n_expected, 10)
+                or n_base_pre < 3
+                or n_base_post < 3
+            ):
                 results.append(EpochResult(sd.sector, n, tc, n_in, n_expected, 0.0, 0.0, "no_data"))
                 continue
             f_in, f_base = sd.flux[intr], sd.flux[base]
@@ -670,6 +695,7 @@ def evaluate_epochs(sectors: list[SectorData], ephem: Ephemeris) -> list[EpochRe
                 status = "marginal"
             results.append(EpochResult(sd.sector, n, tc, n_in, n_expected, depth * 1e6, snr, status))
     return results
+
 
 
 def summarise_epochs(epochs: list[EpochResult]) -> CheckResult:
@@ -2013,7 +2039,18 @@ def main(argv: list[str] | None = None) -> int:
 
 
             try:
-                prefetched = futures.pop(cur_idx).result() if use_prefetch else None
+                if use_prefetch:
+                    fut = futures.pop(cur_idx)
+                    while not fut.done():
+                        try:
+                            prefetched = fut.result(timeout=0.5)
+                            break
+                        except TimeoutError:
+                            continue
+                    else:
+                        prefetched = fut.result()
+                else:
+                    prefetched = None
                 outcome = vet_candidate(
                     tgt.tic_id,
                     tgt.period,

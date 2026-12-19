@@ -1608,113 +1608,6 @@ def test_reclassify_vetted_candidate_pass_generates_dossier_and_ctoi_csv(tmp_pat
 
 
 
-
-def test_reclassify_vetted_candidate_pass_and_fail(tmp_path, monkeypatch):
-    """Promoting REVIEW -> PASS writes dossier + TIC<id>_01_ctoi.csv; REVIEW -> FAIL creates neither."""
-    monkeypatch.delenv("GOLD_BUCKET_NAME", raising=False)
-
-    gold_root = tmp_path / "data" / "gold"
-    part_dir = gold_root / "ingest_date=2026-12-17"
-    part_dir.mkdir(parents=True)
-
-    pass_tic = 320536559
-    fail_tic = 444555666
-    vetted_csv = part_dir / "ctoi_vetted_results.csv"
-    pd.DataFrame(
-        [
-            {
-                "tic_id": pass_tic,
-                "input_period": 3.14159,
-                "refined_period": 3.14159,
-                "refined_t0_btjd": 2890.123,
-                "refined_t0_bjd": 2890.123 + BTJD_OFFSET,
-                "duration_hr": 2.5,
-                "depth_ppm": 1200.0,
-                "stacked_snr": 12.4,
-                "n_sectors": 2,
-                "sectors": "14,15",
-                "n_epochs_dip": 4,
-                "exofop_same_tic_entries": 0,
-                "odd_even_ratio": 0.98,
-                "centroid_shift_arcsec": 0.45,
-                "ctx_st_tmag": 10.5,
-                "ctx_st_teff": 5600.0,
-                "ctx_st_rad": 1.02,
-                "ctx_mass": 0.99,
-                "verdict": "REVIEW",
-                "vetted_on": "2026-12-17",
-            },
-            {
-                "tic_id": fail_tic,
-                "input_period": 4.5678,
-                "refined_period": 4.5678,
-                "refined_t0_btjd": 2891.5,
-                "refined_t0_bjd": 2891.5 + BTJD_OFFSET,
-                "duration_hr": 3.0,
-                "depth_ppm": 1800.0,
-                "stacked_snr": 9.1,
-                "n_sectors": 1,
-                "sectors": "14",
-                "verdict": "REVIEW",
-                "vetted_on": "2026-12-17",
-            },
-        ]
-    ).to_csv(vetted_csv, index=False)
-
-    funnel_csv = tmp_path / "data" / "ctoi_tracker.csv"
-    funnel_md = tmp_path / "data" / "CTOI_TRACKER.md"
-
-    # 1. Promote REVIEW -> PASS
-    updated_path = reclassify_vetted_candidate(
-        tic_id=pass_tic,
-        new_verdict="PASS",
-        note="Clean multi-sector dips confirmed on visual plot inspection",
-        gold_root=gold_root,
-        csv_path=funnel_csv,
-        md_path=funnel_md,
-        pool_dir=tmp_path / "empty_pool",
-    )
-
-    assert updated_path == vetted_csv
-    dossier_path = part_dir / f"ctoi_dossier_TIC{pass_tic}.md"
-    ctoi_csv_path = part_dir / f"TIC{pass_tic}_01_ctoi.csv"
-    assert dossier_path.exists()
-    assert ctoi_csv_path.exists()
-
-    ctoi_df = pd.read_csv(ctoi_csv_path, dtype={"CTOI": str})
-    assert len(ctoi_df) == 1
-    assert int(ctoi_df.loc[0, "TIC"]) == pass_tic
-    assert ctoi_df.loc[0, "CTOI"] == f"{pass_tic}.01"
-    assert ctoi_df.loc[0, "Disp"] == "PC"
-    assert ctoi_df.loc[0, "Prop Period"] == pytest.approx(3.14159)
-    assert ctoi_df.loc[0, "Prop Epoch"] == pytest.approx(2890.123 + BTJD_OFFSET)
-    assert "visual plot inspection" in ctoi_df.loc[0, "Notes"]
-
-    # 2. Reject REVIEW -> FAIL (must NOT create dossier or _ctoi.csv)
-    reclassify_vetted_candidate(
-        tic_id=fail_tic,
-        new_verdict="FAIL",
-        note="Crowded neighbor contamination confirmed",
-        gold_root=gold_root,
-        csv_path=funnel_csv,
-        md_path=funnel_md,
-        pool_dir=tmp_path / "empty_pool",
-    )
-
-    assert not (part_dir / f"ctoi_dossier_TIC{fail_tic}.md").exists()
-    assert not (part_dir / f"TIC{fail_tic}_01_ctoi.csv").exists()
-
-    updated_df = pd.read_csv(vetted_csv)
-    verdicts_by_tic = dict(zip(updated_df["tic_id"], updated_df["verdict"]))
-    assert verdicts_by_tic[pass_tic] == "PASS"
-    assert verdicts_by_tic[fail_tic] == "FAIL"
-
-    funnel_df = pd.read_csv(funnel_csv)
-    assert int(funnel_df.loc[0, "vetted_pass"]) == 1
-    assert int(funnel_df.loc[0, "vetted_fail"]) == 1
-    assert int(funnel_df.loc[0, "vetted_review"]) == 0
-
-
 def test_difference_image_centroid_passes_on_target_and_fails_neb():
     from types import SimpleNamespace
 
@@ -1797,5 +1690,51 @@ def test_run_blind_ctoi_sweep_auto_vet_triggers_vetter_for_unvetted_candidates(t
     monkeypatch.setattr(vetter, "load_previously_vetted_tics", lambda gold_root=None: {999888777})
     discovery.run_blind_ctoi_sweep(limit=1, skip_scanned=False, auto_vet=True)
     assert vetter_calls == []
+
+def test_evaluate_epochs_requires_two_sided_baseline():
+    """A transit clipped immediately by a mid-sector gap on one side must be treated as no_data."""
+    cadence = 10.0 / 1440.0
+    # Observations stop right at transit center t0 = 2805.0 (missing post-egress baseline)
+    time = np.arange(2800.0, 2805.02, cadence)
+    flux = np.ones_like(time)
+    flux[np.abs(time - 2805.0) <= 0.05] -= 0.005
+
+    sd = vet.SectorData(10, "SPOC", time, flux, np.full_like(flux, 0.0003))
+    ephem = vet.Ephemeris(period=10.0, t0=2805.0, duration=2.4 / 24.0, depth=0.005)
+    epochs = vet.evaluate_epochs([sd], ephem)
+
+    assert len(epochs) == 1
+    assert epochs[0].status == "no_data"
+
+
+def test_vet_candidate_stage2_early_exit_skips_heavy_network_checks(monkeypatch):
+    """When a fast 1D light-curve check fails outside pytest guard, skip diff_image and contamination."""
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    period = 1.303552
+    t0 = 2801.0
+    sectors = [
+        _make_synthetic_sector(50, 2800.0, period, t0, duration_hr=6.0),
+        _make_synthetic_sector(51, 2830.0, period, t0, duration_hr=6.0),
+    ]
+
+    with (
+        patch("src.ctoi_vetter._fetch_tic_metadata", side_effect=AssertionError("Should not query TIC metadata")),
+        patch("src.ctoi_vetter.check_difference_image_centroid", side_effect=AssertionError("Should not run diff_image")),
+        patch("src.ctoi_vetter.query_contamination", side_effect=AssertionError("Should not query contamination")),
+    ):
+        outcome = vet_candidate(
+            tic_id=192798755,
+            period=period,
+            t0=t0,
+            sectors=sectors,
+            skip_exofop=True,
+            extras={"st_rad": 0.20},
+        )
+
+    assert outcome.verdict == "FAIL"
+    assert outcome.checks["duty_cycle"].status == "fail"
+    assert "skipped" in outcome.checks["diff_image"].detail
+    assert "skipped" in outcome.checks["contamination"].detail
 
 

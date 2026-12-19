@@ -12,6 +12,7 @@ import matplotlib
 from astropy.units import UnitsWarning
 from astropy.utils.console import conf as astropy_console_conf
 from astropy.utils.exceptions import AstropyDeprecationWarning
+from erfa import ErfaWarning
 
 astropy_console_conf.use_color = False
 
@@ -28,6 +29,8 @@ socket.setdefaulttimeout(30.0)
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*', category=AstropyDeprecationWarning)
 warnings.filterwarnings("ignore", category=UnitsWarning)
+warnings.filterwarnings("ignore", category=ErfaWarning)
+
 
 import astropy.units as u
 import boto3
