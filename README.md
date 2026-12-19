@@ -136,6 +136,8 @@ TESS-Lakehouse/
 │   ├── LIFETIME_DISCOVERIES.md          # Human-readable lifetime summary & Top 20 HZ table
 │   ├── ctoi_tracker.csv                 # Cumulative CTOI sweep & vetting funnel metrics
 │   └── CTOI_TRACKER.md                  # Human-readable global CTOI discovery/vetting tracker
+├── docs/
+│   └── images/                          # Case-study verification plots & pixel difference SNR heatmaps
 ├── sql/
 │   └── habitable_zone_candidates.sql    # Serverless Athena ranking & multi-planet join query
 ├── scripts/
@@ -153,10 +155,11 @@ TESS-Lakehouse/
 │   ├── lifetime_tracker.py              # Deduplicated lifetime CSV & Markdown generator
 │   └── bedrock_analyst.py               # Bedrock Converse / Ollama vetting brief (with fallback)
 ├── terraform/
-│   └── main.tf                          # S3, IAM, Glue Catalog/Crawler & Athena IaC
+│   └── main.tf                          # S3, IAM, Glue Catalog/Crawler, Athena & Lambda/ECR/EventBridge IaC
 ├── tests/
 │   └── test_pipeline.py                 # Offline unit tests
 ├── .env.example                         # Environment configuration template (Ollama, Bedrock, S3)
+├── Dockerfile.lambda                    # Slim Python 3.11 container image for weekly serverless ETL Lambda
 ├── pyproject.toml                       # Pytest configuration (strict warning filters, verbose output & pythonpath)
 ├── requirements.txt                     # Pinned Python dependencies
 └── README.md
