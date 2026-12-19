@@ -1,7 +1,7 @@
 # 🪐 TESS-Lakehouse: AWS Serverless Exoplanet Data Lakehouse
 
 [![CI Pipeline](https://github.com/Shawn-Lobo/TESS-Lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/Shawn-Lobo/TESS-Lakehouse/actions/workflows/ci.yml)
-![AWS](https://img.shields.io/badge/AWS-me--central--1-FF9900?logo=amazonwebservices&logoColor=white)
+![AWS](https://img.shields.io/badge/AWS-us--east--1-FF9900?logo=amazonwebservices&logoColor=white)
 ![Terraform](https://img.shields.io/badge/Terraform-IaC-7B42BC?logo=terraform&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 
@@ -26,7 +26,7 @@ flowchart LR
     end
 
     subgraph Orchestration["Scheduling & Compute"]
-        GHA["GitHub Actions / Batch Entrypoints<br/>(Weekly Friday 06:00 UTC)"]
+        GHA["GitHub Actions EventBridge / Lambda / Batch Entrypoints<br/>(Weekly Friday 06:00 UTC)"]
         ING["Python Ingestion Worker<br/>(src/ingest_nasa.py)"]
         ETL["Python ETL & Physics Engine<br/>(src/transform_parquet.py)"]
         BLS["Multi-Core BLS Transit Scanner<br/>(src/lightcurve_scanner.py)"]
@@ -35,7 +35,7 @@ flowchart LR
         LIFE["Lifetime & Funnel Trackers<br/>(lifetime_tracker / ctoi_tracker)"]
     end
 
-    subgraph DataLake["S3 Medallion Data Lake (me-central-1)"]
+    subgraph DataLake["S3 Medallion Data Lake (us-east-1)"]
         B[("S3 Bronze<br/>Raw Hive CSVs + TIC Pool Cache")]
         S[("S3 Silver<br/>Snappy Parquet + HZ BLS Vetted")]
         G[("S3 Gold & Repo Catalog<br/>AI Briefs, CTOI Dossiers & Funnel Ledgers")]
@@ -85,7 +85,7 @@ flowchart LR
 * **Upstream SLA-Aligned Scheduling (FinOps):** Because the NASA Exoplanet Archive publishes confirmed catalog updates weekly on Thursdays, the automated GitHub Actions pipeline runs every **Friday at 06:00 UTC** (`0 6 * * 5`), followed by the AWS Glue Crawler at **06:30 UTC** (`cron(30 6 ? * FRI *)`).
 * **Medallion Architecture & Columnar Storage:** Raw TAP dumps are preserved in **S3 Bronze** (30-day lifecycle transition to `STANDARD_IA`, 365-day expiration), enriched with stellar luminosity, habitable-zone flags, rocky-size classification, Earth Similarity Index (ESI), and BLS transit metrics in Snappy-compressed **Apache Parquet** (**S3 Silver**), and exported as human-readable CSVs and AI briefs in **S3 Gold**.
 * **Deduplicated Multi-Planet Lifetime Catalog:** `src/lifetime_tracker.py` maintains `data/tess_lifetime_records.csv` deduplicated by composite `(tic_id, toi)`—preserving multiple planet candidates orbiting the same host star while tracking `first_seen_date` and `last_seen_date`—and renders `data/LIFETIME_DISCOVERIES.md`.
-* **Regional Alignment (`me-central-1`) & 3-Tier AI Fallback:** All Terraform resources target `me-central-1`. `src/bedrock_analyst.py` automatically loads `.env` via `python-dotenv`, enforces strict astrophysical false-positive guardrails (`pl_trandep <= 10,000 ppm`, `st_rad <= 1.5 R_Sun`, Fulton radius valley regime, and BLS harmonic verification), and supports a 3-tier execution chain—**Amazon Bedrock** (`converse` API in `me-central-1` with `BEDROCK_FALLBACK_REGION` failover), a **local Ollama GPU mode** (`USE_LOCAL_OLLAMA=true` via zero-dependency `urllib.request`), and a **deterministic offline Markdown fallback**.
+* **Regional Alignment (`us-east-1`) & 3-Tier AI Fallback:** All Terraform resources target `us-east-1`. `src/bedrock_analyst.py` automatically loads `.env` via `python-dotenv`, enforces strict astrophysical false-positive guardrails (`pl_trandep <= 10,000 ppm`, `st_rad <= 1.5 R_Sun`, Fulton radius valley regime, and BLS harmonic verification), and supports a 3-tier execution chain—**Amazon Bedrock** (`converse` API in `us-east-1` with `BEDROCK_FALLBACK_REGION` failover), a **local Ollama GPU mode** (`USE_LOCAL_OLLAMA=true` via zero-dependency `urllib.request`), and a **deterministic offline Markdown fallback**.
 * **Natural-Language-to-Athena-SQL (`src/bedrock_analyst.py --ask`):** Translates plain-English astrophysics questions into validated, read-only `tess_lakehouse_db` SQL queries via Amazon Bedrock or local Ollama (`qwen2.5-coder:14b`), enforces strict keyword/schema guardrails and `LIMIT` caps, executes against Amazon Athena (`100 MB` workgroup scan guardrail) or local Silver Parquet tables at `$0` cost, and generates a grounded plain-English summary.
 * **100% Infrastructure as Code (Terraform):** S3 buckets, encryption, public access blocks, lifecycle rules, IAM least-privilege policies, Glue Catalog/Crawler, and Athena Workgroup (100 MB scan cutoff) are declared in `terraform/main.tf`.
 
@@ -129,6 +129,7 @@ TESS-Lakehouse/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml                       # Ruff lint, Pytest offline suite & Terraform validate
+│       ├── deploy_lambda.yml            # Build & push ETL container to Amazon ECR and update Lambda
 │       └── pipeline.yml                 # Scheduled Friday pipeline & lifetime catalog updates
 ├── data/
 │   ├── gold/                            # AI briefs, vetted CSVs, ExoFOP dossiers & TIC<id>_0X_ctoi.csv uploads
@@ -215,7 +216,7 @@ pytest -v
 ```
 
 
-### 3. Deploy Cloud Infrastructure (AWS `me-central-1` / UAE Region)
+### 3. Deploy Cloud Infrastructure (AWS `us-east-1` / US Region)
 ```bash
 cd terraform
 terraform init
@@ -229,7 +230,7 @@ export BRONZE_BUCKET_NAME=$(terraform -chdir=terraform output -raw bronze_bucket
 export SILVER_BUCKET_NAME=$(terraform -chdir=terraform output -raw silver_bucket)
 export GOLD_BUCKET_NAME=$(terraform -chdir=terraform output -raw gold_bucket)
 export ENABLE_BEDROCK=true
-export BEDROCK_REGION=me-central-1
+export BEDROCK_REGION=us-east-1
 export BEDROCK_FALLBACK_REGION=us-east-1
 
 python src/ingest_nasa.py
@@ -248,7 +249,6 @@ terraform destroy
 
 ## 🗺️ Roadmap (Planned Enhancements)
 
-- **Terraform Wiring for AWS Lambda & EventBridge:** Wire the `src/lambda_handler.py` entrypoint into `terraform/main.tf` with a container image or layer and EventBridge cron rule for serverless Friday runs.
 - **Multi-Survey Discovery Expansion (Roman, PLATO, K2/Kepler):** Extend BLS sweeps to archival K2/Kepler light curves and upcoming Nancy Grace Roman and PLATO survey datasets.
 - **Multi-Mission Vetting Cross-Match (Gaia, ZTF, HST/JWST):** Query Gaia DR3/DR4 astrometry (`RUWE`), ZTF baselines, and archival HST/JWST observations on MAST to rule out close binaries and flag atmospheric targets.
 
