@@ -34,12 +34,13 @@ import random
 import socket
 import ssl
 import sys
-import threading
 import warnings
 
-from astroquery.mast import Observations
+from astroquery.mast import Catalogs, Observations
 
 Observations.TIMEOUT = 20  # seconds; prevents indefinite hangs on MAST/TESScut
+Catalogs.TIMEOUT = 20     # seconds; prevents indefinite hangs on MAST TIC catalog queries
+
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Self
@@ -67,7 +68,6 @@ class _NoOpProgressBar:
 astropy_console.ProgressBar = _NoOpProgressBar  # type: ignore[misc, assignment]
 
 
-_DOWNLOAD_LOCK = threading.Lock()
 warnings.filterwarnings("ignore", message=".*tpfmodel submodule is not available.*")
 warnings.filterwarnings("ignore", message='.*"objectname" was deprecated.*')
 warnings.filterwarnings("ignore", message=".*The light curve appears to be zero-centered.*")
@@ -417,29 +417,31 @@ def download_sectors(tic_id: int, max_sectors: int = DEFAULT_MAX_SECTORS) -> lis
         raise VettingError(f"No TESS light curves or TESScut FFIs found on MAST for TIC {tic_id}")
 
     chosen = sorted(best, reverse=True)[:max_sectors]
-    sectors: list[SectorData] = []
-    for sector in sorted(chosen):
+
+    def _download_one(sector: int) -> SectorData | None:
         _, author, row = best[sector]
         try:
-            with _DOWNLOAD_LOCK:
-                _ensure_open_stdio()
-                if author == "TESScut":
-                    tpf = row.download(cutout_size=11, download_dir=str(MAST_CACHE_DIR))
-                    lc = _tesscut_to_lc(tpf)
-                else:
-                    lc = row.download(download_dir=str(MAST_CACHE_DIR))
-                _ensure_open_stdio()
+            if author == "TESScut":
+                tpf = row.download(cutout_size=11, download_dir=str(MAST_CACHE_DIR))
+                lc = _tesscut_to_lc(tpf)
+            else:
+                lc = row.download(download_dir=str(MAST_CACHE_DIR))
         except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError) as exc:
-            _ensure_open_stdio()
             print(f"  [warn] sector {sector} ({author}) download failed: {exc}", flush=True)
-            continue
+            return None
 
         sd = _lc_to_sector_data(lc, sector, author)
-        if sd.time.size >= 50:
-            sectors.append(sd)
+        return sd if sd.time.size >= 50 else None
+
+    _ensure_open_stdio()
+    with ThreadPoolExecutor(max_workers=4) as sec_pool:
+        downloaded = list(sec_pool.map(_download_one, sorted(chosen)))
+    _ensure_open_stdio()
+    sectors = [sd for sd in downloaded if sd is not None]
     if not sectors:
         raise VettingError(f"All sector downloads failed for TIC {tic_id}")
     return sectors
+
 
 
 
@@ -864,17 +866,19 @@ def compute_difference_image_offset(
     }
 
 
-def _fetch_tpf_for_sector(tic_id: int, sector: int) -> Any | None:
+def _fetch_tpf_for_sector(tic_id: int, sector: int, prefer_spoc: bool = True) -> Any | None:
     """Fetch a SPOC TargetPixelFile (or 11x11 TESScut cutout fallback) for a single sector."""
     try:
         import lightkurve as lk
 
-        sr = lk.search_targetpixelfile(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=sector)
-        if len(sr) > 0:
-            return sr[0].download()
+        MAST_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if prefer_spoc:
+            sr = lk.search_targetpixelfile(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=sector)
+            if len(sr) > 0:
+                return sr[0].download(download_dir=str(MAST_CACHE_DIR))
         cut = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
         if len(cut) > 0:
-            return cut[0].download(cutout_size=DIFF_IMAGE_CUTOUT_SIZE)
+            return cut[0].download(cutout_size=DIFF_IMAGE_CUTOUT_SIZE, download_dir=str(MAST_CACHE_DIR))
     except (OSError, ValueError, RuntimeError, lk.LightkurveError, RemoteServiceError):
         return None
 
@@ -896,16 +900,16 @@ def check_difference_image_centroid(
     elif os.getenv("PYTEST_CURRENT_TEST"):
         return CheckResult("pass", "skipped offline TPF lookup in unit test"), None
     else:
-        for sec in reversed(sectors):
+        for sec in list(reversed(sectors))[:2]:
             sec_num = getattr(sec, "sector", None)
             if sec_num is None:
                 continue
-            tpf = _fetch_tpf_for_sector(tic_id, int(sec_num))
+            prefer_spoc = getattr(sec, "author", "SPOC") == "SPOC"
+            tpf = _fetch_tpf_for_sector(tic_id, int(sec_num), prefer_spoc=prefer_spoc)
             if tpf is not None:
                 res = compute_difference_image_offset(tpf, ephem, target_ra=target_ra, target_dec=target_dec)
                 if res is not None:
                     break
-
     if res is None:
         return CheckResult("review", "unable to compute pixel-level difference image"), None
 
@@ -996,23 +1000,26 @@ def exofop_check(table: pd.DataFrame, tic_id: int, period: float, tol: float = E
     return CheckResult("pass", note, metrics)
 
 
-def query_contamination(tic_id: int) -> CheckResult:
+def query_contamination(tic_id: int, tic_meta: dict | None = None) -> CheckResult:
     """Sum neighbour flux ratios within ~2 TESS pixels from the TIC (Tmag-based)."""
     import astropy.units as u
     from astropy.coordinates import SkyCoord
-    from astroquery.exceptions import RemoteServiceError
-    from astroquery.mast import Catalogs
 
     try:
-        target = Catalogs.query_criteria(catalog="Tic", ID=int(tic_id))
-        if len(target) == 0:
+        meta = tic_meta if tic_meta is not None else _fetch_tic_metadata(tic_id)
+        if not meta or meta.get("ra") is None or meta.get("dec") is None or meta.get("Tmag") is None:
             return CheckResult("review", "TIC ID not found in MAST TIC", {})
-        t = target[0]
-        coord = SkyCoord(float(t["ra"]), float(t["dec"]), unit="deg")
+        coord = SkyCoord(float(meta["ra"]), float(meta["dec"]), unit="deg")
         nbrs = Catalogs.query_region(coord, radius=CONTAMINATION_QUERY_ARCSEC * u.arcsec, catalog="TIC").to_pandas()
     except (OSError, ValueError, RuntimeError, KeyError, RemoteServiceError) as exc:
         return CheckResult("review", f"TIC contamination query failed: {exc}", {})
-    return contamination_from_table(nbrs, tic_id, float(t["Tmag"]), catalog_ratio=_safe_float(t["contratio"]) if "contratio" in target.colnames else None)
+    return contamination_from_table(
+        nbrs,
+        tic_id,
+        float(meta["Tmag"]),
+        catalog_ratio=meta.get("contratio"),
+    )
+
 
 def duty_cycle_check(
     ephem: Ephemeris,
@@ -1199,6 +1206,7 @@ def contamination_from_table(nbrs: pd.DataFrame, tic_id: int, tmag_target: float
 # ---------------------------------------------------------------------------
 # Orchestration for a single target
 # ---------------------------------------------------------------------------
+
 def vet_candidate(
     tic_id: int,
     period: float,
@@ -1215,6 +1223,38 @@ def vet_candidate(
     extras: dict | None = None,
 ) -> VettingOutcome:
     """Run all vetting checks. Pass ``sectors`` (and ``exofop_table``) to run fully offline."""
+    # Stage 1: Zero-network ExoFOP check before downloading any light curves
+    if skip_exofop:
+        exofop_chk = CheckResult("review", "skipped (--skip-exofop)")
+    else:
+        try:
+            table = exofop_table if exofop_table is not None else fetch_exofop_ctoi_table()
+            exofop_chk = exofop_check(table, tic_id, period)
+        except (urllib.error.URLError, OSError, TimeoutError, ImportError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+            exofop_chk = CheckResult("review", f"ExoFOP download failed: {exc}")
+
+    if exofop_chk.status == "fail" and sectors is None:
+        ephem = Ephemeris(
+            period=period,
+            t0=t0,
+            duration=(duration_hours / 24.0) if duration_hours else 2.5 / 24.0,
+            depth=0.0,
+        )
+        skipped_note = CheckResult("review", "skipped (already claimed on ExoFOP)")
+        checks: dict[str, CheckResult] = {
+            "duty_cycle": skipped_note,
+            "transit_shape": skipped_note,
+            "odd_even": skipped_note,
+            "epoch_consistency": skipped_note,
+            "out_of_sample": skipped_note,
+            "centroid": skipped_note,
+            "diff_image": skipped_note,
+            "exofop_ctoi": exofop_chk,
+            "contamination": skipped_note,
+        }
+        row = build_result_row(tic_id, period, t0, ephem, [], 0, 0.0, checks, "FAIL", extras or {})
+        return VettingOutcome(row, ephem, [], [], checks, "FAIL", detrended_sectors=[], diff_image=None)
+
     raw = sectors if sectors is not None else download_sectors(tic_id, max_sectors)
     cleaned = [s for s in (clean_sector(sd, edge_trim_days) for sd in raw) if s.time.size >= 50]
     if not cleaned:
@@ -1242,15 +1282,24 @@ def vet_candidate(
     ephem.depth = max(stack_depth, 1e-6)
 
     epochs = evaluate_epochs(detr, ephem)
-    checks: dict[str, CheckResult] = {
+    checks = {
         "duty_cycle": duty_cycle_check(ephem, extras),
         "transit_shape": transit_shape_and_dominance_check(detr, epochs, ephem),
         "odd_even": odd_even_and_secondary_check(detr, epochs, ephem),
         "epoch_consistency": summarise_epochs(epochs),
         "out_of_sample": out_of_sample_check(epochs, latest),
         "centroid": centroid_check(cleaned, epochs, ephem),
+        "exofop_ctoi": exofop_chk,
     }
-    
+
+    # Stage 2: Early exit before expensive MAST catalog/TPF queries if any 1D light-curve check failed
+    if any(c.status == "fail" for c in checks.values()) and not os.getenv("PYTEST_CURRENT_TEST"):
+        skipped_heavy = CheckResult("review", "skipped (failed earlier light-curve check)")
+        checks["diff_image"] = skipped_heavy
+        checks["contamination"] = skipped_heavy
+        row = build_result_row(tic_id, period, t0, ephem, detr, latest, stack_snr, checks, "FAIL", extras or {})
+        return VettingOutcome(row, ephem, cleaned, epochs, checks, "FAIL", detrended_sectors=detr, diff_image=None)
+
     tic_meta = {} if os.getenv("PYTEST_CURRENT_TEST") else _fetch_tic_metadata(tic_id)
     diff_chk, diff_info = check_difference_image_centroid(
         tic_id=tic_id,
@@ -1261,19 +1310,11 @@ def vet_candidate(
     )
     checks["diff_image"] = diff_chk
 
-    if skip_exofop:
-        checks["exofop_ctoi"] = CheckResult("review", "skipped (--skip-exofop)")
-    else:
-        try:
-            table = exofop_table if exofop_table is not None else fetch_exofop_ctoi_table()
-            checks["exofop_ctoi"] = exofop_check(table, tic_id, ephem.period)
-        except (urllib.error.URLError, OSError, TimeoutError, ImportError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
-            checks["exofop_ctoi"] = CheckResult("review", f"ExoFOP download failed: {exc}")
     if skip_contamination:
         checks["contamination"] = CheckResult("review", "skipped (--skip-contamination)")
     else:
         try:
-            checks["contamination"] = query_contamination(tic_id)
+            checks["contamination"] = query_contamination(tic_id, tic_meta=tic_meta)
         except ImportError as exc:
             checks["contamination"] = CheckResult("review", f"astroquery unavailable: {exc}")
 
@@ -1281,6 +1322,7 @@ def vet_candidate(
     verdict = "FAIL" if "fail" in statuses else "REVIEW" if "review" in statuses else "PASS"
     row = build_result_row(tic_id, period, t0, ephem, detr, latest, stack_snr, checks, verdict, extras or {})
     return VettingOutcome(row, ephem, cleaned, epochs, checks, verdict, detrended_sectors=detr, diff_image=diff_info)
+
 
 _ORIG_VET_CANDIDATE = vet_candidate
 
@@ -1454,14 +1496,18 @@ SOLAR_RADIUS_AU = 0.00465047
 EARTH_RADII_PER_SOLAR_RADIUS = 109.076
 
 
-def _fetch_tic_metadata(tic_id: int) -> dict:
-    """Best-effort MAST TIC catalog lookup for ExoFOP dossier coordinates, mass, logg, and Gaia ID."""
-    try:
-        from astroquery.exceptions import RemoteServiceError
-        from astroquery.mast import Catalogs
+_TIC_META_CACHE: dict[int, dict] = {}
 
-        tbl = Catalogs.query_criteria(catalog="Tic", ID=int(tic_id))
+
+def _fetch_tic_metadata(tic_id: int) -> dict:
+    """Best-effort MAST TIC catalog lookup (cached per process)."""
+    tic_key = int(tic_id)
+    if tic_key in _TIC_META_CACHE:
+        return _TIC_META_CACHE[tic_key]
+    try:
+        tbl = Catalogs.query_criteria(catalog="Tic", ID=tic_key)
         if len(tbl) == 0:
+            _TIC_META_CACHE[tic_key] = {}
             return {}
         row = tbl[0]
         out = {}
@@ -1474,9 +1520,11 @@ def _fetch_tic_metadata(tic_id: int) -> dict:
                     fval = _safe_float(val)
                     if fval is not None:
                         out[col] = fval
+        _TIC_META_CACHE[tic_key] = out
         return out
     except (ImportError, OSError, ValueError, RuntimeError, KeyError, RemoteServiceError):
         return {}
+
 
 
 def _compute_exofop_physics_and_uncertainties(outcome: VettingOutcome, meta: dict) -> dict:
@@ -2001,7 +2049,13 @@ def main(argv: list[str] | None = None) -> int:
 
     non_fail = [(tid, v) for tid, v in summary if v in ("PASS", "REVIEW")]
     err_suffix = f", ERROR: {n_error}" if n_error else ""
+    total_elapsed = _format_duration(wall_time.time() - start).strip()
     print(f"Summary ({n_vetted} vetted this run — PASS: {n_pass}, REVIEW: {n_review}, FAIL: {n_fail}{err_suffix}):")
+    print(f"Total elapsed: {total_elapsed}")
+
+
+
+
     if non_fail:
         for tid, v in non_fail:
             print(f"  TIC {tid}: {v}")

@@ -1,6 +1,6 @@
 # TESS-Lakehouse Global CTOI Discovery & Vetting Funnel
 
-_Last updated: 2026-12-19 04:56 UTC (deduplicated by `tic_id` across all `data/gold/ingest_date=*` runs)._
+_Last updated: 2026-12-19 05:52 UTC (deduplicated by `tic_id` across all `data/gold/ingest_date=*` runs)._
 
 | Funnel Stage | Unique TIC Stars | Share |
 |---|---:|---:|
