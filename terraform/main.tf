@@ -18,9 +18,9 @@ provider "aws" {
 }
 
 variable "aws_region" {
-  description = "Primary AWS region for S3, Glue, Athena, and Lambda (Dubai / me-central-1)"
+  description = "Primary AWS region for S3, Glue, Athena, and Lambda (N. Virginia / us-east-1)"
   type        = string
-  default     = "me-central-1"
+  default     = "us-east-1"
 }
 
 variable "project_name" {
@@ -216,7 +216,6 @@ resource "aws_ecr_repository" "etl_lambda" {
 
 resource "aws_ecr_lifecycle_policy" "etl_lambda_cleanup" {
   repository = aws_ecr_repository.etl_lambda.name
-
   policy = jsonencode({
     rules = [{
       rulePriority = 1
