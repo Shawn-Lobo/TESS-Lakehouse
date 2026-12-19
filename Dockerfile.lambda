@@ -1,7 +1,8 @@
 FROM public.ecr.aws/lambda/python:3.11
 
-# Install only slim serverless ETL dependencies (exclude heavy lightkurve/astropy/matplotlib)
-RUN pip install --no-cache-dir \
+# Install only slim serverless ETL dependencies using prebuilt manylinux wheels
+RUN pip install --no-cache-dir --only-binary=:all: \
+    "numpy==1.26.4" \
     "pandas==2.2.2" \
     "pyarrow==16.1.0" \
     "requests==2.32.3" \
