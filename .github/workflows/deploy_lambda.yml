@@ -1,0 +1,61 @@
+name: Build & Deploy Weekly ETL Lambda
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile.lambda"
+      - "src/lambda_handler.py"
+      - "src/ingest_nasa.py"
+      - "src/transform_parquet.py"
+      - "src/storage.py"
+      - "src/lifetime_tracker.py"
+      - ".github/workflows/deploy_lambda.yml"
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: me-central-1
+  ECR_REPOSITORY: tess-lakehouse-etl
+  LAMBDA_FUNCTION_NAME: tess-lakehouse-weekly-etl
+
+jobs:
+  build-and-deploy:
+    name: Build Container & Push to ECR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push Lambda container image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build --platform linux/amd64 --provenance=false -f Dockerfile.lambda -t "$ECR_REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+      - name: Update Lambda function code (if already created)
+        run: |
+          if aws lambda get-function --function-name "$LAMBDA_FUNCTION_NAME" >/dev/null 2>&1; then
+            aws lambda update-function-code \
+              --function-name "$LAMBDA_FUNCTION_NAME" \
+              --image-uri "${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:latest"
+            aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
+          else
+            echo "Image pushed to ECR. Run terraform apply -var='enable_lambda_etl=true' to create the Lambda function."
+          fi
