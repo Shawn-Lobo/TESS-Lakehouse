@@ -448,11 +448,12 @@ def run_blind_ctoi_sweep(
 
     target_rows = [row for _, row in targets.iterrows()]
     use_prefetch = scan_tic_lightcurve is _ORIG_SCAN_TIC_LIGHTCURVE
-    prefetch_workers = min(3, max(1, total)) if use_prefetch else 1
+    prefetch_workers = 1
 
     def _prefetch_star(tic_val: str, stagger_sec: float = 0.0) -> dict[str, Any]:
-        time.sleep(stagger_sec + random.uniform(0.15, 0.45))
+        time.sleep(stagger_sec + random.uniform(0.4, 0.9))
         return fetch_and_prepare_lightcurve(tic_id=tic_val, max_sectors=max_sectors)
+
 
     try:
         with ThreadPoolExecutor(max_workers=prefetch_workers) as io_pool:
@@ -642,18 +643,17 @@ def run_blind_ctoi_sweep(
     logger.info("Saved CTOI sweep results (%d novel candidates) to %s", novel_count, out_path)
 
     target_gold_bucket = (gold_bucket or os.getenv("GOLD_BUCKET_NAME", "")).strip()
+    s3_uri: str | None = None
     if target_gold_bucket:
         s3_key = f"vetting_reports/ingest_date={snapshot_date}/ctoi_discoveries.csv"
         boto3.client("s3").upload_file(str(out_path), target_gold_bucket, s3_key)
-        uri = f"s3://{target_gold_bucket}/{s3_key}"
-        logger.info("Uploaded CTOI sweep CSV to %s", uri)
-        return uri
-        
+        s3_uri = f"s3://{target_gold_bucket}/{s3_key}"
+        logger.info("Uploaded CTOI sweep CSV to %s", s3_uri)
+
     try:
         from src.ctoi_tracker import update_ctoi_ledger
     except ImportError:
         from ctoi_tracker import update_ctoi_ledger
-
 
     stats = update_ctoi_ledger(gold_bucket=target_gold_bucket)
     logger.info(
@@ -666,7 +666,6 @@ def run_blind_ctoi_sweep(
         stats["vetted_fail"],
     )
 
-    
     if auto_vet:
         try:
             from src.ctoi_vetter import _ensure_open_stdio, load_previously_vetted_tics
@@ -688,9 +687,8 @@ def run_blind_ctoi_sweep(
             _ensure_open_stdio()
             run_vetter([])
 
+    return s3_uri if s3_uri else str(out_path)
 
-
-    return str(out_path)
 
 
 

@@ -2003,11 +2003,12 @@ def main(argv: list[str] | None = None) -> int:
     summary: list[tuple[int, str]] = []
     start = wall_time.time()
     use_prefetch = vet_candidate is _ORIG_VET_CANDIDATE and len(targets) > 1
-    prefetch_workers = min(2, len(targets))
+    prefetch_workers = 1
 
     def _prefetch_sectors(tic_val: int, stagger_sec: float = 0.0) -> list[SectorData]:
-        wall_time.sleep(stagger_sec + random.uniform(0.25, 0.75))
+        wall_time.sleep(stagger_sec + random.uniform(0.4, 0.9))
         return download_sectors(tic_val, max_sectors=args.max_sectors)
+
 
     with ThreadPoolExecutor(max_workers=max(1, prefetch_workers)) as io_pool:
         futures: dict[int, Future[list[SectorData]]] = {}
